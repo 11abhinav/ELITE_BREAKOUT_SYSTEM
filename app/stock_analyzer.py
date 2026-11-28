@@ -535,24 +535,31 @@ def onboard_qualifying_candidates(max_candidates: int = 25) -> dict:
         watcher = FinancialFilingWatcher() if FinancialFilingWatcher is not None else None
         db_entries = []
 
+        # Gate 1: Real Upstox instrument key required
+        mapped_candidates = []
         for sym in candidates:
             summary["checked"] += 1
             ex = qualifying_map.get(sym, "NSE")
-
-            # Gate 1: Real Upstox instrument key required
             ikey = mapper.get_instrument_key(sym)
             if not ikey:
                 summary["data_insufficient"].append(sym)
                 db_entries.append({"symbol": sym, "exchange": ex, "status": "DATA_INSUFFICIENT", "reason": "No Upstox instrument key"})
-                continue
+            else:
+                mapped_candidates.append(sym)
 
-            # Gate 2: Real Upstox 1D candles + split/anomaly check
+        # Gate 2: Batch-fetch real Upstox 1D candles once for all mapped candidates
+        hist_map = {}
+        if mapped_candidates:
             try:
-                hist = fetch_unified_historical([sym], period="1y", interval="1d", requester="UNIVERSE_ONBOARDING")
-                df_h = hist.get(sym) if isinstance(hist, dict) else None
+                hist_res = fetch_unified_historical(mapped_candidates, period="1y", interval="1d", requester="UNIVERSE_ONBOARDING")
+                if isinstance(hist_res, dict):
+                    hist_map = hist_res
             except Exception as _he:
-                df_h = None
-                logger.debug(f"Onboarding Upstox candle fetch warning for {sym}: {_he}")
+                logger.debug(f"Onboarding Upstox batch candle fetch warning: {_he}")
+
+        for sym in mapped_candidates:
+            ex = qualifying_map.get(sym, "NSE")
+            df_h = hist_map.get(sym)
 
             if df_h is None or df_h.empty or len(df_h) < 20 or "Close" not in df_h.columns:
                 summary["pending"].append(sym)

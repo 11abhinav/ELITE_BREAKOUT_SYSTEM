@@ -14616,9 +14616,45 @@ def get_all_master_symbols() -> dict:
         return _MASTER_SYMBOLS_DB_CACHE or {}
 
 
+_APPROVED_UNIVERSE_TABLE_READY = False
+_APPROVED_UNIVERSE_TABLE_LOCK = threading.Lock()
+
+
+def _ensure_approved_universe_table() -> bool:
+    """Idempotently ensure approved_universe exists even when init_db() hits its fast-path check."""
+    global _APPROVED_UNIVERSE_TABLE_READY
+    if _APPROVED_UNIVERSE_TABLE_READY:
+        return True
+    with _APPROVED_UNIVERSE_TABLE_LOCK:
+        if _APPROVED_UNIVERSE_TABLE_READY:
+            return True
+        try:
+            with get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS approved_universe (
+                            symbol TEXT PRIMARY KEY,
+                            exchange TEXT DEFAULT 'NSE',
+                            status TEXT NOT NULL DEFAULT 'APPROVED',
+                            reason TEXT,
+                            onboarded_at TIMESTAMPTZ DEFAULT NOW(),
+                            last_checked_at TIMESTAMPTZ DEFAULT NOW()
+                        )
+                    """)
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_approved_universe_status ON approved_universe(status)")
+                conn.commit()
+            _APPROVED_UNIVERSE_TABLE_READY = True
+            return True
+        except Exception as e:
+            logger.debug(f"Ensure approved_universe table notice: {e}")
+            return False
+
+
 def get_dynamic_approved_universe() -> dict:
     """Return dynamic approved, quarantined, and pending symbol sets from approved_universe."""
     out = {"approved": set(), "quarantined": set(), "pending": set()}
+    if not _ensure_approved_universe_table():
+        return out
     try:
         with get_connection() as conn:
             with conn.cursor() as cur:
@@ -14644,7 +14680,7 @@ def upsert_approved_universe_entries(entries: list) -> bool:
     if not entries:
         return False
     try:
-        init_db()
+        _ensure_approved_universe_table()
         deduped = {}
         for item in entries:
             sym = str(item.get("symbol") or "").strip().upper()
@@ -14687,6 +14723,8 @@ def upsert_approved_universe_entries(entries: list) -> bool:
 def seed_approved_universe_from_json(clean_symbols: set, quarantined_symbols: set) -> bool:
     """Idempotently seed baseline certified clean & quarantined symbols without overwriting dynamic updates."""
     if not clean_symbols and not quarantined_symbols:
+        return False
+    if not _ensure_approved_universe_table():
         return False
     try:
         args = []
