@@ -494,7 +494,7 @@ def _collect_daily_qualifying_symbols() -> dict:
     return qualifying
 
 
-def onboard_qualifying_candidates(max_candidates: int = None) -> dict:
+def onboard_qualifying_candidates(max_candidates: int = None, newly_added_master: set = None) -> dict:
     """
     Daily IPO / New Stock Onboarding Gate:
     Checks all NSE/BSE stocks meeting Daily Builder criteria that are not yet in ApprovedUniverseRegistry.
@@ -514,10 +514,27 @@ def onboard_qualifying_candidates(max_candidates: int = None) -> dict:
         registry = ApprovedUniverseRegistry()
         existing = registry.clean_symbols | registry.quarantined_symbols
         qualifying_map = _collect_daily_qualifying_symbols()
-        candidates = sorted(set(qualifying_map.keys()) - existing)
+        qual_set = set(qualifying_map.keys())
+        candidates = sorted(qual_set - existing)
         if max_candidates is not None and max_candidates > 0:
             candidates = candidates[:max_candidates]
+
+        logger.info(
+            f"🔎 [UNIVERSE ONBOARDING] Daily criteria check (Price>=₹100, MCap>=₹1000Cr, AvgVol30d>=50k): "
+            f"qualifying={len(qual_set)} | already_approved={len(registry.clean_symbols)} | "
+            f"quarantined={len(registry.quarantined_symbols)} | new_candidates={len(candidates)}"
+        )
+        if newly_added_master:
+            new_upper = {str(s).strip().upper() for s in newly_added_master if s}
+            new_qual = sorted(new_upper & qual_set)
+            new_not_qual = sorted(new_upper - qual_set)
+            logger.info(
+                f"📊 [NEW MASTER CRITERIA CHECK] Newly added to master_symbols={len(new_upper)} | "
+                f"Qualified (Price/MCap/Vol)={len(new_qual)} {new_qual[:25]} | "
+                f"Not Qualified Yet={len(new_not_qual)} {new_not_qual[:25]}"
+            )
         if not candidates:
+            logger.info("✅ [UNIVERSE ONBOARDING] No new qualifying candidates left to onboard.")
             return summary
 
         try:
@@ -539,15 +556,20 @@ def onboard_qualifying_candidates(max_candidates: int = None) -> dict:
 
         # Gate 1: Real Upstox instrument key required
         mapped_candidates = []
+        no_upstox = []
         for sym in candidates:
             summary["checked"] += 1
             ex = qualifying_map.get(sym, "NSE")
             ikey = mapper.get_instrument_key(sym)
             if not ikey:
+                no_upstox.append(sym)
                 summary["data_insufficient"].append(sym)
                 db_entries.append({"symbol": sym, "exchange": ex, "status": "DATA_INSUFFICIENT", "reason": "No Upstox instrument key"})
             else:
                 mapped_candidates.append(sym)
+        if no_upstox:
+            logger.info(f"⚠️ [UNIVERSE ONBOARDING] Gate 1 (Upstox Key Missing) FAILED ({len(no_upstox)}): {no_upstox[:25]}")
+        logger.info(f"✅ [UNIVERSE ONBOARDING] Gate 1 (Upstox Key) PASSED ({len(mapped_candidates)}/{len(candidates)}): {mapped_candidates[:25]}")
 
         # Gate 2: Batch-fetch real Upstox 1D candles once for all mapped candidates
         hist_map = {}
@@ -583,6 +605,12 @@ def onboard_qualifying_candidates(max_candidates: int = None) -> dict:
 
             filing_candidates.append(sym)
 
+        if summary["pending"]:
+            logger.info(f"⏳ [UNIVERSE ONBOARDING] Gate 2 (<20d Upstox History) PENDING ({len(summary['pending'])}): {summary['pending'][:25]}")
+        if summary["quarantined"]:
+            logger.info(f"🚫 [UNIVERSE ONBOARDING] Gate 2 (Split Spike >85%) QUARANTINED ({len(summary['quarantined'])}): {summary['quarantined'][:25]}")
+        logger.info(f"✅ [UNIVERSE ONBOARDING] Gate 2 (Upstox 1D >=20d & Clean) PASSED ({len(filing_candidates)}): {filing_candidates[:25]}")
+
         # Gate 3: Concurrent batch exchange filing hydration (NSE/BSE) for all candle-validated candidates
         if filing_candidates and watcher is not None:
             missing_pit_syms = [
@@ -590,11 +618,13 @@ def onboard_qualifying_candidates(max_candidates: int = None) -> dict:
                 if not os.path.exists(os.path.join("data", "pit_raw_filings", f"{s}.json"))
             ]
             if missing_pit_syms:
+                logger.info(f"🌐 [UNIVERSE ONBOARDING] Gate 3: Polling NSE/BSE exchange filings for {len(missing_pit_syms)} candidates: {missing_pit_syms[:25]}")
                 try:
                     watcher.poll_exchange_filings(target_symbols=missing_pit_syms, max_workers=6)
                 except Exception as _we:
                     logger.debug(f"Onboarding batch filing poll warning: {_we}")
 
+        no_filing_syms = []
         for sym in filing_candidates:
             ex = qualifying_map.get(sym, "NSE")
             pit_ok = False
@@ -609,12 +639,16 @@ def onboard_qualifying_candidates(max_candidates: int = None) -> dict:
                     pit_ok = False
 
             if not pit_ok:
+                no_filing_syms.append(sym)
                 summary["data_insufficient"].append(sym)
                 db_entries.append({"symbol": sym, "exchange": ex, "status": "DATA_INSUFFICIENT", "reason": "Exchange filings not yet available"})
                 continue
 
             summary["approved"].append(sym)
             db_entries.append({"symbol": sym, "exchange": ex, "status": "APPROVED", "reason": "Passed TradingView + Upstox + PIT Filing gates"})
+
+        if no_filing_syms:
+            logger.info(f"⚠️ [UNIVERSE ONBOARDING] Gate 3 (No Exchange Filings Yet) DATA_INSUFFICIENT ({len(no_filing_syms)}): {no_filing_syms[:25]}")
 
         if db_entries:
             upsert_approved_universe_entries(db_entries)
@@ -630,12 +664,13 @@ def onboard_qualifying_candidates(max_candidates: int = None) -> dict:
         if summary["quarantined"]:
             _atomic_update_universe_json(QUARANTINE_JSON, set(summary["quarantined"]))
 
-        if summary["approved"] or summary["quarantined"]:
-            logger.info(
-                f"🚀 [UNIVERSE ONBOARDING] Checked={summary['checked']} | "
-                f"Approved={len(summary['approved'])} {summary['approved']} | "
-                f"Quarantined={len(summary['quarantined'])} | Pending={len(summary['pending'])}"
-            )
+        logger.info(
+            f"🚀 [UNIVERSE ONBOARDING COMPLETE] Checked={summary['checked']} | "
+            f"Approved=+{len(summary['approved'])} {summary['approved'][:25]} | "
+            f"Quarantined=+{len(summary['quarantined'])} {summary['quarantined'][:25]} | "
+            f"PendingHistory={len(summary['pending'])} {summary['pending'][:25]} | "
+            f"DataInsufficient={len(summary['data_insufficient'])} {summary['data_insufficient'][:25]}"
+        )
     except Exception as e:
         logger.warning(f"⚠️ Universe onboarding warning: {e}")
     return summary
@@ -652,14 +687,25 @@ def refresh_master_symbols_universe(force: bool = False, run_onboarding: bool = 
         logger.debug("⏭️ [MASTER SYMBOLS] Already refreshed within 24h. Skipping duplicate sync.")
         return True
     try:
-        from database import sync_master_symbols, upsert_scanner_health
+        from database import sync_master_symbols, upsert_scanner_health, get_all_master_symbols
+        existing_db_syms = set()
+        try:
+            existing_db_syms = {str(k).strip().upper() for k in (get_all_master_symbols() or {}).keys()}
+        except Exception:
+            existing_db_syms = set()
         m = _load_master_symbol_dictionary()
+        base_keys = set(m.keys()) | existing_db_syms
+        new_nse_added = []
+        new_bse_added = []
         
         # 1. Fetch live NSE equity list (EQUITY_L.csv) & BSE security master (catches newly listed NSE/BSE IPOs)
         live_nse = fetch_live_nse_equities()
         if live_nse:
             for item in live_nse:
                 sym = item['symbol']
+                if sym not in base_keys:
+                    new_nse_added.append(sym)
+                    base_keys.add(sym)
                 if sym not in m:
                     m[sym] = item
 
@@ -667,8 +713,19 @@ def refresh_master_symbols_universe(force: bool = False, run_onboarding: bool = 
         if live_bse:
             for item in live_bse:
                 sym = item['symbol']
+                if sym not in base_keys:
+                    new_bse_added.append(sym)
+                    base_keys.add(sym)
                 if sym not in m:
                     m[sym] = item
+
+        if new_nse_added or new_bse_added:
+            logger.info(
+                f"🆕 [MASTER SYMBOLS] Added {len(new_nse_added)} new NSE & {len(new_bse_added)} new BSE stocks to master_symbols | "
+                f"NSE={sorted(new_nse_added)[:25]} | BSE={sorted(new_bse_added)[:25]}"
+            )
+        else:
+            logger.info(f"✅ [MASTER SYMBOLS] Master list up-to-date (total={len(m)}, new_nse=0, new_bse=0).")
         
         if m:
             symbol_rows = list(m.values())
@@ -677,7 +734,8 @@ def refresh_master_symbols_universe(force: bool = False, run_onboarding: bool = 
             _LAST_MASTER_REFRESH_TIME = now_ts
             onboard_msg = ""
             if run_onboarding:
-                ob = onboard_qualifying_candidates()
+                newly_added = set(new_nse_added) | set(new_bse_added)
+                ob = onboard_qualifying_candidates(newly_added_master=newly_added)
                 onboard_msg = f" | Onboarded: +{len(ob.get('approved', []))} approved, {len(ob.get('pending', []))} pending"
             if ok:
                 try:
