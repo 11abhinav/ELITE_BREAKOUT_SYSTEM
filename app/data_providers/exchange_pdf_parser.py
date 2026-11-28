@@ -137,12 +137,20 @@ def _ocr_image_with_osd(img: "Image.Image", timeout: float = 12.0, prefer_180: b
     """
     if not _OCR_AVAILABLE or img is None:
         return ""
-    if getattr(img, "mode", "") == "P":
-        try:
-            img = img.convert("L")
-        except Exception:
-            pass
-    txt = pytesseract.image_to_string(img, timeout=timeout, config="--psm 6") or ""
+    try:
+        mode = getattr(img, "mode", "")
+        if mode in ("RGBA", "LA"):
+            bg = Image.new("RGB", img.size, (255, 255, 255))
+            bg.paste(img, mask=img.split()[-1])
+            img = bg.convert("L")
+        elif mode in ("P", "1"):
+            img = img.convert("RGB").convert("L")
+    except Exception:
+        pass
+    try:
+        txt = pytesseract.image_to_string(img, timeout=timeout, config="--psm 6") or ""
+    except Exception:
+        txt = ""
     low = re.sub(r"\s+", " ", txt.lower())
     _has_inverted = any(k in low for k in _UPSIDE_DOWN_TOKENS)
     _strong_upright = (
@@ -157,23 +165,46 @@ def _ocr_image_with_osd(img: "Image.Image", timeout: float = 12.0, prefer_180: b
     _non_pnl_upright = (
         "independent auditor", "limited review", "chartered accountants", "based on our review",
         "dear sir", "dear madam", "assets and liabilities", "cash flows from operating",
+        "statement of assets and liabilities", "statement of cash flow",
+        "notes to the unaudited", "notes to the audited", "notes to standalone", "notes to consolidated",
         "security cover", "regulation 52(4)", "regulation 54",
     )
     if not _has_inverted and len(txt.strip()) >= 150 and (_is_ifrs_upright or any(k in low for k in _strong_upright) or any(k in low for k in _non_pnl_upright)):
+        # If upright P&L table was recognized (not non-P&L) but boxed gridlines caused --psm 6 to drop numeric columns,
+        # retry once with --psm 4 and keep whichever captured more financial figures.
+        _is_pnl_hit = _is_ifrs_upright or any(k in low for k in _strong_upright[:7])
+        if _is_pnl_hit and len(re.findall(r"\b\d[\d,]{2,}(?:\.\d{1,2})?\b", txt)) < 6:
+            try:
+                txt4 = pytesseract.image_to_string(img, timeout=min(12.0, timeout), config="--psm 4") or ""
+                if len(re.findall(r"\b\d[\d,]{2,}(?:\.\d{1,2})?\b", txt4)) > len(re.findall(r"\b\d[\d,]{2,}(?:\.\d{1,2})?\b", txt)):
+                    return txt4.strip()
+            except Exception:
+                pass
         return txt.strip()
 
     best_txt = txt.strip()
     best_score = _score_ocr_readability(best_txt)
     tried_degs: Set[int] = {0}
 
+    def _is_clean_oriented(t_low: str, t_raw: str) -> bool:
+        if len(t_raw.strip()) < 120:
+            return False
+        if any(k in t_low for k in _UPSIDE_DOWN_TOKENS):
+            return False
+        return (
+            any(k in t_low for k in _strong_upright)
+            or any(k in t_low for k in _non_pnl_upright)
+            or ("revenues" in t_low and "profit" in t_low)
+        )
+
     # If inverted upside-down glyphs detected in embedded text or 0-deg pass, probe 180 first (~3-4s)
     if prefer_180 or _has_inverted:
         tried_degs.add(180)
         try:
             rot_180 = img.rotate(-180, expand=True)
-            txt_180 = pytesseract.image_to_string(rot_180, timeout=min(9.0, timeout), config="--psm 6") or ""
+            txt_180 = pytesseract.image_to_string(rot_180, timeout=min(12.0, timeout), config="--psm 6") or ""
             low_180 = re.sub(r"\s+", " ", txt_180.lower())
-            if len(txt_180.strip()) >= 120 and (any(k in low_180 for k in _strong_upright) or ("revenues" in low_180 and "profit" in low_180)):
+            if _is_clean_oriented(low_180, txt_180):
                 return txt_180.strip()
             sc_180 = _score_ocr_readability(txt_180)
             if sc_180 > best_score:
@@ -183,15 +214,19 @@ def _ocr_image_with_osd(img: "Image.Image", timeout: float = 12.0, prefer_180: b
             pass
 
     try:
-        osd_raw = pytesseract.image_to_osd(img, timeout=4.0)
+        osd_img = img
+        if getattr(img, "width", 0) > 1000 or getattr(img, "height", 0) > 1400:
+            osd_img = img.copy()
+            osd_img.thumbnail((1000, 1400))
+        osd_raw = pytesseract.image_to_osd(osd_img, timeout=4.0)
         m_rot = re.search(r"Rotate:\s*(\d+)", str(osd_raw))
         deg = int(m_rot.group(1)) if m_rot else 0
         if deg in (90, 180, 270) and deg not in tried_degs:
             tried_degs.add(deg)
             rot_img = img.rotate(-deg, expand=True)
-            rot_txt = pytesseract.image_to_string(rot_img, timeout=timeout, config="--psm 6") or ""
+            rot_txt = pytesseract.image_to_string(rot_img, timeout=min(24.0, max(18.0, timeout)), config="--psm 6") or ""
             rot_low = re.sub(r"\s+", " ", rot_txt.lower())
-            if len(rot_txt.strip()) >= 120 and any(k in rot_low for k in _strong_upright):
+            if _is_clean_oriented(rot_low, rot_txt):
                 return rot_txt.strip()
             sc_rot = _score_ocr_readability(rot_txt)
             if sc_rot > best_score or (sc_rot == best_score and len(rot_txt.strip()) > len(best_txt)):
@@ -209,9 +244,9 @@ def _ocr_image_with_osd(img: "Image.Image", timeout: float = 12.0, prefer_180: b
         tried_degs.add(deg)
         try:
             rot_img = img.rotate(-deg, expand=True)
-            rot_txt = pytesseract.image_to_string(rot_img, timeout=min(20.0, max(16.0, timeout)), config="--psm 6") or ""
+            rot_txt = pytesseract.image_to_string(rot_img, timeout=min(24.0, max(18.0, timeout)), config="--psm 6") or ""
             rot_low = re.sub(r"\s+", " ", rot_txt.lower())
-            if len(rot_txt.strip()) >= 120 and (any(k in rot_low for k in _strong_upright) or ("revenues" in rot_low and "profit" in rot_low)):
+            if _is_clean_oriented(rot_low, rot_txt):
                 return rot_txt.strip()
             sc_rot = _score_ocr_readability(rot_txt)
             if sc_rot > best_score or (sc_rot == best_score and len(rot_txt.strip()) > len(best_txt) * 1.15):
@@ -508,7 +543,7 @@ def _clean_token_number(token: str) -> Optional[float]:
     """Parses a numerical token from a table line, handling (negative) and comma separators."""
     if not token:
         return None
-    token = token.strip().lstrip("·•₹t#@~_`*|[]")
+    token = token.strip().strip("·•₹t#@~_`*|[]{}")
     # Filter out tokens containing alphabetical letters or bracket equations like [5-6]
     if re.search(r"[a-zA-Z]", token) or "[" in token or "]" in token:
         return None
@@ -544,16 +579,24 @@ def _normalize_ocr_text(text: str) -> str:
     text = re.sub(r"\b(\d{1,2}),(\d{2})\.(202\d)\b", r"\1.\2.\3", text)  # OCR date comma: 30,09.2026 -> 30.09.2026
     text = re.sub(r"(?<=\d);(?=\d)", ",", text)                         # OCR semicolon: 13;646.84 -> 13,646.84
     text = re.sub(r"(?<=\d):(?=\d{2}(?:\s|$|\)))", ".", text)           # OCR colon decimal: 1,069:04 -> 1,069.04
-    text = re.sub(r"(?<=\d)\s*,\s*(?=\d)", ",", text)
+    text = re.sub(r"(?<=\d)[ \t]*,[ \t]*(?=\d)", ",", text)
     text = re.sub(r"(?<=\d),(?=\d{2}(?:\s|$|\)))", ".", text)           # OCR comma decimal: 276,90 -> 276.90
-    text = re.sub(r'(\d+[\d,]*)\s*\.\s*(\d+)', r'\1.\2', text)
+    text = re.sub(r'(\d+[\d,]*)[ \t]*\.[ \t]*(\d+)', r'\1.\2', text)
     # Repair OCR dot/comma swaps in Indian numbers: '1.29,783' -> '1,29,783', '68.547.37' -> '68,547.37', '5.484 42' -> '5,484.42'
     text = re.sub(r'\b(\d{1,3})\.(\d{2,3}),(\d{3})\b', r'\1,\2,\3', text)
     text = re.sub(r'\b(\d{1,3})\.(\d{3})\.(\d{2})\b', r'\1,\2.\3', text)
-    text = re.sub(r'(?<![\d\.])(\d{1,2})\.(\d{3})\s+(\d{2})(?=\s|$|\))', r'\1,\2.\3', text)
-    text = re.sub(r'(?<![\d\.])(\d+,\d{3})\s+(\d{2})(?=\s|$|\))', r'\1.\2', text)
+    text = re.sub(r"(?<![\d\.])(\d{1,2})\.(\d{3})[ \t]+(\d{2})(?=\s|$|\))", r"\1,\2.\3", text)
+    text = re.sub(r"(?<![\d\.])(\d+,\d{3})[ \t]+(\d{2})(?=\s|$|\))", r"\1.\2", text)
+    # In whole-integer Indian tables (comma-thousands like 76,006 with no large .XX 2-decimal amounts above EPS),
+    # OCR often misreads thousands comma as dot (e.g. 77.435 -> 77,435, 1.720 -> 1,720, (6.249) -> (6,249)).
+    _pre_eps = re.split(r"(?i)earnings\s*[/\(]?loss\)?\s*per\s*share|earnings\s*per\s*(?:equity\s*)?share", text, maxsplit=1)[0]
+    _comma_ints = len(re.findall(r"(?<![\d\.])\d{1,3},\d{3}(?![\d\.])", _pre_eps))
+    _dot_thous = len(re.findall(r"(?<![\d\.])\d{1,3}\.\d{3}(?![\d\.])", _pre_eps))
+    _two_dec_large = [m for m in re.findall(r"\b(\d[\d,]*\.\d{2})\b", _pre_eps) if float(m.replace(",", "")) >= 100.0]
+    if _comma_ints >= 2 and _dot_thous >= 2 and len(_two_dec_large) <= 2:
+        text = re.sub(r"(?<![\d\.])(\d{1,3})\.(\d{3})(?!\d|\.)", r"\1,\2", text)
     # Fix spaced numbers in Indian balance sheets: "1 747.30" -> "1747.30", "4 882.27" -> "4882.27"
-    text = re.sub(r"(?<![\d\.])(\d{1,2})\s+(\d{3}(?:[,\.]\d{2})?\b)", r"\1\2", text)
+    text = re.sub(r"(?<![\d\.])(\d{1,2})[ \t]+(\d{3}(?:[,\.]\d{2})?\b)", r"\1\2", text)
 
     # Clean OCR vertical bar artifacts before words (e.g. lTotal -> Total, |Income -> Income)
     text = re.sub(r"\b[l|1iI](total|income|revenue|other|profit|expenses)\b", r"\1", text, flags=re.I)
@@ -1288,7 +1331,13 @@ class ExchangePdfParser:
         doc_unit = "crore"
         _UNIT_BILLION_RE = r"(?:\([^\)\n]{0,8}\bin\s*billions?\)|(?:\brs\.?|\binr|₹)\s*in\s*billions?\b|\bin\s+billions?\b)"
         _UNIT_MILLION_RE = r"(?:in\s*m[il1]{1,2}[lr1]{0,2}[il1][co][nr]s?|\([\{\[\*a-z0-9\|%\s]{0,8}in\s*m[il1]{1,2}[lr1]{0,2}[il1][co][nr]s?[^\)\n]*\)|(?:rs\.?|inr|n|r|z|a)\s*(?:in\s*)?m[il1]{1,2}[lr1]{0,2}[il1][co][nr]s?\b|(?:\d[\d,]*\s*mn\b|\bin\s*mn\b|\(\s*mn\s*\)))"
-        _UNIT_LAKH_RE = r"(?:\([a-z%tflz\?\'\s]{0,5}in\s*l(?:[an]k[bh]?s?|acs?)\)|(?:\b[ztf%]{1,2}|\brs\.?|\binr)\s*in\s*l(?:[an]k[bh]?s?|acs?)\b|\bin\s+l(?:[an]k[bh]?s?|acs?|aks?)\b|\bl(?:[an]k[bh]?s?|acs?)\s*(?:except|unless)\b|(?:\bin\s+|/\s*\d*\s*)luc[,\.\s]|luc[^\w\n]{0,4}ex)"
+        _UNIT_LAKH_RE = (
+            r"(?:\([a-z%tflz\?\'\./\s]{0,16}(?:in|rs\.?|inr|₹|amount)\s*[/\.\-\s]*l(?:[an]k[bh]?s?|acs?|aks?)\b[^\)\n]*\)"
+            r"|(?:\b[ztf%]{1,2}|\brs\.?|\binr|₹)\s*(?:in\s*|[/\.\-]\s*)?l(?:[an]k[bh]?s?|acs?|aks?)\b"
+            r"|\bin\s+l(?:[an]k[bh]?s?|acs?|aks?)\b"
+            r"|\bl(?:[an]k[bh]?s?|acs?)\s*(?:except|unless)\b"
+            r"|(?:\bin\s+|/\s*\d*\s*)luc[,\.\s]|luc[^\w\n]{0,4}ex)"
+        )
         _UNIT_CRORE_RE = r"(?:\([a-z%tflz\?\'\s]{0,5}in\s*cr[o0]ree?s?\)|\b(?:rs\.?|inr|z|t|f)\s*(?:in|ln)?\s*cr[o0]ree?s?\b|\b(?:in|ln)\s*cr[o0]ree?s?\b|<n\s*crore|\bcr[o0]res?\s*(?:except|unless)\b)"
 
         # Phase 2: Lightweight document-wide text pre-scan & candidate scoring
@@ -1552,8 +1601,11 @@ class ExchangePdfParser:
                             if _p3_ocr and not _is_scanned_or_sig_only(_p3_ocr):
                                 text = _p3_ocr.strip()
                                 cached_page_texts[page_idx] = text
-                    except Exception:
-                        pass
+                            logger.info(
+                                f"🔍 [PDF_PARSER: SCAN_OCR] {symbol} p{page_idx+1}: chars={len(_p3_ocr.strip() if _p3_ocr else '')}"
+                            )
+                    except Exception as _scan_ocr_err:
+                        logger.info(f"⚠️ [PDF_PARSER: SCAN_OCR_ERR] {symbol} p{page_idx+1}: {_scan_ocr_err}")
                 if _is_scanned_or_sig_only(text):
                     continue
 
@@ -2004,7 +2056,7 @@ class ExchangePdfParser:
                 "share of profit", "share of net profit", "share of loss", "jointly controlled",
                 "joint venture", "associates", "associate", "non-controlling", "non controlling",
                 "minority interest", "on sale of", "disposal of", "fixed asset", "property",
-                "investment", "subsidiar", "per share", "margin", "ratio", "carried to",
+                "investment", "subsidiar", "per share", "margin", " ratio", "ratios", "carried to",
                 "appropriat", "capital gain", "net of amorti", "amortisation", "retained",
                 "discontinued",
             ]
@@ -2013,17 +2065,44 @@ class ExchangePdfParser:
             for _line_i, line in enumerate(raw_lines):
                 line_str = line.strip()
                 line_lower, nums = _extract_row_nums(line_str)
+                _used_nextline_col0 = False
                 # Next-line numeric alignment recovery: if label row has 0 nums (e.g. M&MFIN "XI profit / (loss) for the period"
-                # followed immediately by numbers on the next line before OCI numbers), peek at raw_lines[_line_i + 1].
-                if not nums and _line_i + 1 < len(raw_lines) and not any(k in line_lower for k in _PAT_EXCLUDE_KWS):
+                # or rotated/multi-line OCR tables where Col 0 appears on the line(s) right below the label),
+                # peek up to 3 lines ahead and take the FIRST numeric line (Col 0 is always index 0).
+                _is_non_pat_anchor = any(k in line_lower for k in ("revenue", "total income", "total expenses", "before tax", "before exceptional"))
+                if not nums and _line_i + 1 < len(raw_lines) and (
+                    _is_non_pat_anchor or not any(k in line_lower for k in _PAT_EXCLUDE_KWS)
+                ):
                     if any(k in line_lower for k in [
-                        "profit / (loss) for the period", "profit/(loss) for the period", "profit for the period",
-                        "profit after tax", "total revenue from operations", "revenue from operations", "total income"
+                        "profit / (loss) for the period", "profit/(loss) for the period", "profit/ (loss) for the period",
+                        "profit for the period", "profit after tax", "profit/(loss) after tax", "profit / (loss) after tax",
+                        "profit before tax", "profit/(loss) before tax", "profit / (loss) before tax",
+                        "total revenue from operations", "revenue from operations", "total income", "total expenses",
                     ]):
-                        _, _next_nums = _extract_row_nums(raw_lines[_line_i + 1].strip())
-                        if len(_next_nums) >= max(2, num_cols if num_cols >= 2 else 2):
-                            nums = _next_nums
-                            line_str = f"{line_str} {raw_lines[_line_i + 1].strip()}"
+                        for _look in range(1, 4):
+                            if _line_i + _look >= len(raw_lines):
+                                break
+                            _nxt_s = raw_lines[_line_i + _look].strip()
+                            if not _nxt_s:
+                                continue
+                            _nxt_low, _nxt_nums = _extract_row_nums(_nxt_s)
+                            _alpha_words = [w for w in re.findall(r"[a-z]{3,}", _nxt_low) if w not in ("unaudited", "audited", "lakhs", "lacs", "crores", "crore", "refer", "note", "notes", "new", "dein", "aco", "mited", "limited")]
+                            _is_known_label = any(
+                                k in _nxt_low for k in (
+                                    "income", "revenue", "expense", "profit", "loss", "tax",
+                                    "dividend", "interest", "rental", "material", "employee",
+                                    "depreciation", "finance", "comprehensive", "earnings",
+                                    "capital", "reserve", "exceptional", "subtotal", "total",
+                                )
+                            )
+                            if _alpha_words and (_is_known_label or len(_nxt_s) > 14):
+                                # Stop if we hit a distinct row label (do not steal another row's numbers)
+                                break
+                            if _nxt_nums:
+                                nums = _nxt_nums
+                                line_str = f"{line_str} {_nxt_s}"
+                                _used_nextline_col0 = True
+                                break
                 if not nums:
                     continue
 
@@ -2054,7 +2133,9 @@ class ExchangePdfParser:
                     continue
 
                 # Col 0 is always the latest reporting period in SEBI Reg 33 format
-                if len(nums) >= num_cols:
+                if _used_nextline_col0:
+                    last_val = nums[0]
+                elif len(nums) >= num_cols:
                     last_val = nums[-num_cols]
                 elif len(nums) >= 1:
                     # In OCR-recovered tables or non-standard column counts, Col 0 is the first column
@@ -2098,7 +2179,8 @@ class ExchangePdfParser:
                 elif (any(k in line_lower for k in [
                     "profit for the period", "profit / (loss) for the period", "profit/(loss) for the period",
                     "profit/ (loss) for the period", "profit i (loss) for the period", "profit | (loss) for the period",
-                    "net profit for the period", "profit after tax", "ordinary activities (after tax)", "ordinary activities after tax",
+                    "net profit for the period", "profit after tax", "profit/(loss) after tax", "profit / (loss) after tax", "profit/ (loss) after tax",
+                    "ordinary activities (after tax)", "ordinary activities after tax",
                     "net profit / (loss) for the period", "net profit/(loss) for the period",
                     "profit / (loss)", "profit/ (loss)", "profit/(loss)", "profit i (loss)", "profit | (loss)", "profit/ {loss)",
                     "profit/{loss)", "profit (loss)", "net profit / (loss)", "net profit/(loss)", "net profit/ (loss)", "net profit"
@@ -2106,6 +2188,7 @@ class ExchangePdfParser:
                     is_high_pat = any(k in line_lower for k in [
                         "profit for the period", "profit / (loss) for the period", "profit/(loss) for the period",
                         "profit/ (loss) for the period", "net profit for the period", "profit after tax",
+                        "profit/(loss) after tax", "profit / (loss) after tax", "profit/ (loss) after tax",
                         "ordinary activities (after tax)", "ordinary activities after tax",
                         "net profit / (loss) for the period", "net profit/(loss) for the period"
                     ]) or ("ordinary activities" in line_lower and "after tax" in line_lower)
@@ -2280,6 +2363,18 @@ class ExchangePdfParser:
                         if pbt is None and found_pbt is not None:
                             pbt = found_pbt * mult
 
+                    # If Strategy A already found PAT/PBT (e.g. garbled tax prevented PBT-Tax=PAT match)
+                    # but Revenue labels were detached from numbers, locate PBT position in parsed_nums
+                    # so the exact Revenue + OtherIncome = TotalIncome accounting identity still runs.
+                    if pbt_idx == -1 and pat is not None and pbt is not None and mult > 0:
+                        _target_pbt_raw = abs(pbt / mult)
+                        for _pi, _pn in enumerate(parsed_nums):
+                            if abs(abs(_pn) - _target_pbt_raw) <= max(1.0, _target_pbt_raw * 0.01):
+                                pbt_idx = _pi
+                                break
+                        if pbt_idx == -1 and len(parsed_nums) >= 6:
+                            pbt_idx = (len(parsed_nums) * 2) // 3
+
                     if rev_from_ops is None and total_income is None and pbt_idx != -1:
                         def _is_non_date_num(n: float) -> bool:
                             if abs(n - int(n)) < 1e-6:
@@ -2371,7 +2466,15 @@ class ExchangePdfParser:
                 else:
                     logger.warning(f"⚠️ [PDF_PARSER] {symbol}: Rejecting PAT={pat} Cr inconsistent with PBT={pbt} Cr (rev={rev} Cr)")
                     pat = None
-            if pat is not None and (abs(pat) > 100_000.0 or (rev is not None and rev > 0 and abs(pat) > max(500.0, rev * 2.5))):
+            if pat is not None and (
+                abs(pat) > 100_000.0
+                or (
+                    rev is not None
+                    and rev > 0
+                    and abs(pat) > max(500.0, rev * 2.5)
+                    and not (pbt is not None and abs(pat) <= max(abs(pbt) * 1.25, 100.0) and abs(pat) <= 50_000.0)
+                )
+            ):
                 logger.warning(f"⚠️ [PDF_PARSER] {symbol}: Rejecting physically implausible PAT={pat} Cr (rev={rev} Cr)")
                 pat = None
 
@@ -2668,6 +2771,14 @@ class ExchangePdfParser:
                                     f"📑 [PDF_PARSER] {symbol}: Extracted via Press Release Fallback ({period_end}): "
                                     f"Rev = {c_rev} Cr, PAT = {c_pat} Cr"
                                 )
+
+        if not records and len(pdf_bytes) >= 20000:
+            logger.info(
+                f"ℹ️ [PDF_PARSER: SUMMARY] {symbol}: 0 records extracted "
+                f"(pages={total_doc_pages}, unit={doc_unit}, scores={[(p+1, s) for p, s, _ in page_scores]}, "
+                f"garbled={sorted(p+1 for p in garbled_pages)}, ocr_attempted={sorted(p+1 for p in ocr_attempted_pages)}, "
+                f"non_pnl={sorted(p+1 for p in non_pnl_pages)}, elapsed={time.time() - t_parse_start:.1f}s)"
+            )
 
         return records
 

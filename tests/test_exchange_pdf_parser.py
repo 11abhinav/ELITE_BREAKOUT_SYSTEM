@@ -223,3 +223,104 @@ class TestExchangePdfParser:
         assert rec.period_end_date == "2026-09-30"
         assert rec.revenue is not None and rec.revenue > 500.0
         assert rec.net_profit is not None and rec.net_profit > 30.0
+
+    def test_amount_in_rs_lakhs_multiline_and_exceptional_pat_ocr(self):
+        """
+        Verifies:
+        1. '(Amount in Rs./lakhs)' unit detection -> 0.01 Cr scaling
+        2. Multi-line detached numeric alignment for 'Total revenue from operations',
+           'Profit/(loss) before tax', and 'Profit/(loss) after tax' (not blocked by 'ratio' in 'operations')
+        3. Holding-company exceptional gain PAT (> 500 Cr, > 2.5x Rev) accepted when corroborated by PBT
+        """
+        import io
+        from unittest.mock import patch
+        from PIL import Image
+        import PyPDF2
+        import app.data_providers.exchange_pdf_parser as epp
+
+        writer = PyPDF2.PdfWriter()
+        writer.add_blank_page(width=600, height=840)
+        writer.add_blank_page(width=600, height=840)
+        buf = io.BytesIO()
+        writer.write(buf)
+        pdf_bytes = buf.getvalue()
+
+        ocr_text = """TEST HOLDING CO LIMITED
+STANDALONE UNAUDITED FINANCIAL RESULTS FOR QUARTER AND HALF YEAR ENDED 30TH SEPTEMBER 2026
+(Amount in Rs./lakhs)
+Quarter ended
+30-Sep-2026 30-Jun-2026
+Unaudited Unaudited
+Total revenue from operations
+7,442.44
+0.20
+Total expenses
+61.33
+50.61
+(VII) Profit/(loss) before tax
+87,608.84
+(50.41)
+(IX) Profit/(loss) after tax
+87,556.36
+(49.49)
+"""
+        parser = ExchangePdfParser()
+        dummy_img = Image.new("RGB", (800, 1000))
+        with patch.object(epp, "_OCR_AVAILABLE", True), \
+             patch.object(epp, "_HAS_PDFTOPPM", True), \
+             patch.object(epp, "_render_page_image_fast", return_value=dummy_img), \
+             patch.object(epp, "_ocr_image_with_osd", return_value=ocr_text):
+            records = parser.parse_sebi_reg33_pdf(pdf_bytes, symbol="TESTHOLD")
+
+        assert len(records) == 1
+        rec = records[0]
+        assert rec.period_end_date == "2026-09-30"
+        assert rec.raw_fact_details.get("unit_detected") == "lakh"
+        assert abs(rec.revenue - 74.4244) < 0.01
+        assert abs(rec.net_profit - 875.5636) < 0.01
+
+    def test_integer_table_dot_thousands_and_right_border_bracket_ocr(self):
+        """
+        Verifies:
+        1. OCR comma-as-dot repair ('77.435', '1.720]') in integer-only Indian Lakhs tables
+        2. Right-edge table border stripping ('76,086]', '1,720]')
+        3. Horizontal-only whitespace normalization ('6,150\\n11' not merged into '6,150.11')
+        """
+        import io
+        from unittest.mock import patch
+        from PIL import Image
+        import PyPDF2
+        import app.data_providers.exchange_pdf_parser as epp
+
+        writer = PyPDF2.PdfWriter()
+        writer.add_blank_page(width=600, height=840)
+        writer.add_blank_page(width=600, height=840)
+        buf = io.BytesIO()
+        writer.write(buf)
+        pdf_bytes = buf.getvalue()
+
+        ocr_text = """TEST TYRES INDIA LIMITED
+STATEMENT OF STANDALONE UNAUDITED FINANCIAL RESULTS FOR THE QUARTER AND HALF YEAR ENDED SEPTEMBER 30, 2026
+(Rs. In Lakhs)
+1 | Revenue from operations | 76,086] | 77.435 | 59.646 | 153.521 | 125,268 | 247.588|
+2 | Other Income | 459 | 582 | 454 | 1,041 | 921 | 1,870
+Total Income | 76,545 | 78,017 | 60,100 | 154,562 | 126,189 | 249,458
+3 | Total expenses | 74.209 | 77,965 | 58,348 | 152,174 | 122,541 | 238,965
+6 | Profit before tax | 2,336 | 870 | 1,752 | 3,206 | 3,648 | 8,316
+8 | Profit/(loss) for the period/ year | 1.720] | 651 | 1,307 | 2,371 | 2,718 | 6,150
+11 | (a) Basic (Rs.) | 7.46 | 2.82 | 5.67 | 10.28 | 11.78 | 26.66
+"""
+        parser = ExchangePdfParser()
+        dummy_img = Image.new("RGB", (800, 1000))
+        with patch.object(epp, "_OCR_AVAILABLE", True), \
+             patch.object(epp, "_HAS_PDFTOPPM", True), \
+             patch.object(epp, "_render_page_image_fast", return_value=dummy_img), \
+             patch.object(epp, "_ocr_image_with_osd", return_value=ocr_text):
+            records = parser.parse_sebi_reg33_pdf(pdf_bytes, symbol="TESTTYRE")
+
+        assert len(records) == 1
+        rec = records[0]
+        assert rec.period_end_date == "2026-09-30"
+        assert abs(rec.revenue - 760.86) < 0.01
+        assert abs(rec.net_profit - 17.20) < 0.01
+        assert abs(rec.eps - 7.46) < 0.01
