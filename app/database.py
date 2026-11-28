@@ -740,6 +740,22 @@ def init_db(force: bool = False):
                 except Exception as e:
                     logger.debug(f"Index creation notice on master_symbols: {e}")
 
+                # 2b. approved_universe (dynamic clean/quarantined universe registry)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS approved_universe (
+                        symbol TEXT PRIMARY KEY,
+                        exchange TEXT DEFAULT 'NSE',
+                        status TEXT NOT NULL DEFAULT 'APPROVED',
+                        reason TEXT,
+                        onboarded_at TIMESTAMPTZ DEFAULT NOW(),
+                        last_checked_at TIMESTAMPTZ DEFAULT NOW()
+                    )
+                """)
+                try:
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_approved_universe_status ON approved_universe(status)")
+                except Exception as e:
+                    logger.debug(f"Index creation notice on approved_universe: {e}")
+
                 # 3. candidates
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS candidates (
@@ -14600,6 +14616,107 @@ def get_all_master_symbols() -> dict:
         return _MASTER_SYMBOLS_DB_CACHE or {}
 
 
+def get_dynamic_approved_universe() -> dict:
+    """Return dynamic approved, quarantined, and pending symbol sets from approved_universe."""
+    out = {"approved": set(), "quarantined": set(), "pending": set()}
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT symbol, status FROM approved_universe")
+                for row in cur.fetchall() or []:
+                    sym = str(row[0] or "").strip().upper()
+                    status = str(row[1] or "").strip().upper()
+                    if not sym:
+                        continue
+                    if status == "APPROVED":
+                        out["approved"].add(sym)
+                    elif status == "QUARANTINED":
+                        out["quarantined"].add(sym)
+                    else:
+                        out["pending"].add(sym)
+    except Exception as e:
+        logger.debug(f"Dynamic approved_universe fetch notice: {e}")
+    return out
+
+
+def upsert_approved_universe_entries(entries: list) -> bool:
+    """Bulk upsert approved/quarantined/pending universe entries into approved_universe."""
+    if not entries:
+        return False
+    try:
+        init_db()
+        deduped = {}
+        for item in entries:
+            sym = str(item.get("symbol") or "").strip().upper()
+            if not sym:
+                continue
+            deduped[sym] = (
+                sym,
+                str(item.get("exchange") or "NSE").strip().upper(),
+                str(item.get("status") or "APPROVED").strip().upper(),
+                str(item.get("reason") or "")[:500],
+            )
+        if not deduped:
+            return False
+        args = [deduped[s] for s in sorted(deduped.keys())]
+        from psycopg2.extras import execute_values
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                execute_values(
+                    cur,
+                    """
+                    INSERT INTO approved_universe (symbol, exchange, status, reason, onboarded_at, last_checked_at)
+                    VALUES %s
+                    ON CONFLICT (symbol) DO UPDATE
+                    SET exchange = EXCLUDED.exchange,
+                        status = EXCLUDED.status,
+                        reason = EXCLUDED.reason,
+                        last_checked_at = CURRENT_TIMESTAMP
+                    """,
+                    args,
+                    template="(%s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                    page_size=500,
+                )
+            conn.commit()
+        return True
+    except Exception as e:
+        logger.error(f"Failed to upsert approved_universe entries: {e}")
+        return False
+
+
+def seed_approved_universe_from_json(clean_symbols: set, quarantined_symbols: set) -> bool:
+    """Idempotently seed baseline certified clean & quarantined symbols without overwriting dynamic updates."""
+    if not clean_symbols and not quarantined_symbols:
+        return False
+    try:
+        args = []
+        for sym in sorted({str(s).strip().upper() for s in (clean_symbols or set()) if s}):
+            args.append((sym, "NSE", "APPROVED", "Baseline certified universe"))
+        for sym in sorted({str(s).strip().upper() for s in (quarantined_symbols or set()) if s}):
+            args.append((sym, "NSE", "QUARANTINED", "Baseline anomaly quarantine"))
+        if not args:
+            return False
+        from psycopg2.extras import execute_values
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                execute_values(
+                    cur,
+                    """
+                    INSERT INTO approved_universe (symbol, exchange, status, reason, onboarded_at, last_checked_at)
+                    VALUES %s
+                    ON CONFLICT (symbol) DO NOTHING
+                    """,
+                    args,
+                    template="(%s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                    page_size=500,
+                )
+            conn.commit()
+        return True
+    except Exception as e:
+        logger.debug(f"Seed approved_universe notice: {e}")
+        return False
+
+
 # =====================================================================================
 # [VERSION: DB_EXPORT_SUITE_v1.0] EXHAUSTIVE DATABASE TABLE INSPECTION & EXPORT API HELPERS
 # =====================================================================================
@@ -14630,6 +14747,7 @@ KNOWN_TABLE_DESCRIPTIONS = {
     "earnings_calendar": "Removed — see corporate_events.py",
     "sector_rankings": "Blended Sector Relative Strength Rankings",
     "master_symbols": "Master Equities Symbol & Sector Directory",
+    "approved_universe": "Dynamic Approved & Quarantined Scanner Universe",
     "global_notifications": "Unified System Alerts & Push Notifications",
     "telegram_queue": "Outbound Telegram Alert Queue Ledger",
     "push_subscriptions": "PWA Web Push Notification Subscriptions",
@@ -14665,6 +14783,7 @@ KNOWN_TABLE_CATEGORIES = {
     "earnings_calendar": "AI & Analytics Caches (Removed)",
     "sector_rankings": "AI & Analytics Caches",
     "master_symbols": "AI & Analytics Caches",
+    "approved_universe": "Trading & Portfolio",
     "global_notifications": "Communications & Infrastructure",
     "telegram_queue": "Communications & Infrastructure",
     "push_subscriptions": "Communications & Infrastructure",

@@ -336,15 +336,16 @@ def _load_master_symbol_dictionary() -> dict:
         if k not in master:
             master[k] = v
 
-    # 1. Load from DB table master_symbols (if master has < 1000 items)
-    if len(master) < 1000:
-        try:
-            from database import get_all_master_symbols
-            db_symbols = get_all_master_symbols()
-            if db_symbols:
-                master.update(db_symbols)
-        except Exception as e:
-            logger.warning(f"Error loading master_symbols from DB in autocomplete: {e}")
+    # 1. Merge active symbols from DB table master_symbols so newly synced NSE/BSE IPOs appear in autocomplete
+    try:
+        from database import get_all_master_symbols
+        db_symbols = get_all_master_symbols()
+        if db_symbols:
+            for sym_k, sym_v in db_symbols.items():
+                if sym_k not in master:
+                    master[sym_k] = sym_v
+    except Exception as e:
+        logger.warning(f"Error loading master_symbols from DB in autocomplete: {e}")
 
     # 2. Load from temp_universe.parquet if still under-populated
     if len(master) < 1000 and os.path.exists("data/temp_universe.parquet"):
@@ -399,10 +400,224 @@ def fetch_live_nse_equities() -> list:
     return results
 
 
+def fetch_live_bse_equities() -> list:
+    """Fetch active BSE equity symbols via BseSecurityMasterResolver."""
+    results = []
+    try:
+        try:
+            from app.data_providers.bse_security_master import BseSecurityMasterResolver
+        except ImportError:
+            from data_providers.bse_security_master import BseSecurityMasterResolver
+        resolver = BseSecurityMasterResolver()
+        by_canonical = getattr(resolver, "_by_canonical", {}) or {}
+        for sym, entry in by_canonical.items():
+            sym_u = str(sym or "").strip().upper()
+            if not sym_u:
+                continue
+            comp = str(getattr(entry, "company_name", "") or sym_u).strip()
+            results.append({
+                "symbol": sym_u,
+                "company_name": comp,
+                "exchange": "BSE",
+                "sector": "EQUITY",
+            })
+    except Exception as e:
+        logger.warning(f"Live BSE security master fetch warning: {e}")
+    return results
+
+
+def _atomic_update_universe_json(json_path: str, new_symbols: set) -> None:
+    """Atomically merge newly certified/quarantined symbols into a universe JSON file."""
+    if not new_symbols:
+        return
+    import json, os, tempfile
+    existing = set()
+    if os.path.exists(json_path):
+        try:
+            with open(json_path, "r", encoding="utf-8") as f:
+                existing = {str(s).strip().upper() for s in json.load(f).get("symbols", []) if s}
+        except Exception:
+            existing = set()
+    merged = sorted(existing | {str(s).strip().upper() for s in new_symbols if s})
+    if len(merged) == len(existing):
+        return
+    os.makedirs(os.path.dirname(json_path), exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(json_path), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"count": len(merged), "symbols": merged}, f, indent=2)
+        os.replace(tmp_path, json_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def _collect_daily_qualifying_symbols() -> dict:
+    """
+    Collect NSE & BSE symbols meeting Daily Builder liquidity/price/mcap criteria
+    (close >= 100, mcap >= 1000 Cr, 30d avg volume >= 50,000) from temp_universe.parquet and DB watchlists.
+    Returns {symbol: exchange}.
+    """
+    import os
+    qualifying = {}
+    temp_pq = os.path.join("data", "temp_universe.parquet")
+    if os.path.exists(temp_pq):
+        try:
+            df = pd.read_parquet(temp_pq)
+            for _, row in df.iterrows():
+                raw_t = str(row.get("ticker", "") or "").upper().strip()
+                ex = "BSE" if raw_t.startswith("BSE:") or raw_t.endswith(".BO") else "NSE"
+                sym = raw_t.replace("NSE:", "").replace("BSE:", "").replace(".NS", "").replace(".BO", "").strip()
+                if sym:
+                    qualifying[sym] = ex
+        except Exception as e:
+            logger.warning(f"Onboarding temp_universe read warning: {e}")
+
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                for q in (
+                    'SELECT DISTINCT "Stock" FROM daily_watchlist WHERE "Stock" IS NOT NULL AND "Stock" != \'\'',
+                    'SELECT DISTINCT symbol FROM daily_watchlist_v2 WHERE symbol IS NOT NULL AND symbol != \'\'',
+                ):
+                    try:
+                        cur.execute(q)
+                        for r in cur.fetchall() or []:
+                            sym = str(r[0] or "").strip().upper()
+                            if sym and sym not in qualifying:
+                                qualifying[sym] = "NSE"
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return qualifying
+
+
+def onboard_qualifying_candidates(max_candidates: int = 25) -> dict:
+    """
+    Daily IPO / New Stock Onboarding Gate:
+    Checks NSE/BSE stocks meeting Daily Builder criteria that are not yet in ApprovedUniverseRegistry.
+    Requires: (1) Upstox instrument mapping, (2) >=20 trading days of real Upstox 1D candles with no unadjusted split spike,
+    and (3) exchange filing ingestion (NSE/BSE). Promotes passing symbols into approved_universe DB & JSON.
+    """
+    import os, json
+    summary = {"checked": 0, "approved": [], "quarantined": [], "pending": [], "data_insufficient": []}
+    try:
+        try:
+            from app.live_fundamental_scanner import ApprovedUniverseRegistry, CLEAN_UNIVERSE_JSON, QUARANTINE_JSON
+            from app.database import upsert_approved_universe_entries
+        except ImportError:
+            from live_fundamental_scanner import ApprovedUniverseRegistry, CLEAN_UNIVERSE_JSON, QUARANTINE_JSON
+            from database import upsert_approved_universe_entries
+
+        registry = ApprovedUniverseRegistry()
+        existing = registry.clean_symbols | registry.quarantined_symbols
+        qualifying_map = _collect_daily_qualifying_symbols()
+        candidates = sorted(set(qualifying_map.keys()) - existing)[:max_candidates]
+        if not candidates:
+            return summary
+
+        try:
+            from app.market_data.providers.upstox_instrument_mapper import UpstoxInstrumentMapper
+        except ImportError:
+            from market_data.providers.upstox_instrument_mapper import UpstoxInstrumentMapper
+        try:
+            from app.price_cache import fetch_unified_historical
+        except ImportError:
+            from price_cache import fetch_unified_historical
+        try:
+            from scripts.financial_filing_watcher import FinancialFilingWatcher
+        except ImportError:
+            FinancialFilingWatcher = None
+
+        mapper = UpstoxInstrumentMapper()
+        watcher = FinancialFilingWatcher() if FinancialFilingWatcher is not None else None
+        db_entries = []
+
+        for sym in candidates:
+            summary["checked"] += 1
+            ex = qualifying_map.get(sym, "NSE")
+
+            # Gate 1: Real Upstox instrument key required
+            ikey = mapper.get_instrument_key(sym)
+            if not ikey:
+                summary["data_insufficient"].append(sym)
+                db_entries.append({"symbol": sym, "exchange": ex, "status": "DATA_INSUFFICIENT", "reason": "No Upstox instrument key"})
+                continue
+
+            # Gate 2: Real Upstox 1D candles + split/anomaly check
+            try:
+                hist = fetch_unified_historical([sym], period="1y", interval="1d", requester="UNIVERSE_ONBOARDING")
+                df_h = hist.get(sym) if isinstance(hist, dict) else None
+            except Exception as _he:
+                df_h = None
+                logger.debug(f"Onboarding Upstox candle fetch warning for {sym}: {_he}")
+
+            if df_h is None or df_h.empty or len(df_h) < 20 or "Close" not in df_h.columns:
+                summary["pending"].append(sym)
+                db_entries.append({"symbol": sym, "exchange": ex, "status": "PENDING_HISTORY", "reason": "Awaiting >=20 Upstox 1D sessions"})
+                continue
+
+            closes = pd.to_numeric(df_h["Close"], errors="coerce").dropna()
+            if len(closes) < 20:
+                summary["pending"].append(sym)
+                db_entries.append({"symbol": sym, "exchange": ex, "status": "PENDING_HISTORY", "reason": "Insufficient valid Close bars"})
+                continue
+
+            max_jump = float(closes.pct_change().abs().max() or 0.0)
+            if max_jump > 0.85:
+                summary["quarantined"].append(sym)
+                db_entries.append({"symbol": sym, "exchange": ex, "status": "QUARANTINED", "reason": f"Unadjusted split/price spike ({max_jump:.1%})"})
+                continue
+
+            # Gate 3: Exchange filing hydration (NSE/BSE)
+            pit_ok = False
+            pit_file = os.path.join("data", "pit_raw_filings", f"{sym}.json")
+            if watcher is not None:
+                try:
+                    watcher.poll_exchange_filings(target_symbols=[sym], max_workers=2)
+                except Exception as _we:
+                    logger.debug(f"Onboarding filing poll warning for {sym}: {_we}")
+            if os.path.exists(pit_file):
+                try:
+                    with open(pit_file, "r", encoding="utf-8") as pf:
+                        pdata = json.load(pf)
+                    if pdata.get("quarterly") or pdata.get("annual"):
+                        pit_ok = True
+                except Exception:
+                    pit_ok = False
+
+            if not pit_ok:
+                summary["data_insufficient"].append(sym)
+                db_entries.append({"symbol": sym, "exchange": ex, "status": "DATA_INSUFFICIENT", "reason": "Exchange filings not yet available"})
+                continue
+
+            summary["approved"].append(sym)
+            db_entries.append({"symbol": sym, "exchange": ex, "status": "APPROVED", "reason": "Passed TradingView + Upstox + PIT Filing gates"})
+
+        if db_entries:
+            upsert_approved_universe_entries(db_entries)
+        if summary["approved"]:
+            _atomic_update_universe_json(CLEAN_UNIVERSE_JSON, set(summary["approved"]))
+        if summary["quarantined"]:
+            _atomic_update_universe_json(QUARANTINE_JSON, set(summary["quarantined"]))
+
+        if summary["approved"] or summary["quarantined"]:
+            logger.info(
+                f"🚀 [UNIVERSE ONBOARDING] Checked={summary['checked']} | "
+                f"Approved={len(summary['approved'])} {summary['approved']} | "
+                f"Quarantined={len(summary['quarantined'])} | Pending={len(summary['pending'])}"
+            )
+    except Exception as e:
+        logger.warning(f"⚠️ Universe onboarding warning: {e}")
+    return summary
+
+
 _LAST_MASTER_REFRESH_TIME = 0.0
 
-def refresh_master_symbols_universe(force: bool = False) -> bool:
-    """07:00 AM IST Daily Job: Sync all active NSE/BSE equity symbols into DB master_symbols table at most once per 24 hours."""
+def refresh_master_symbols_universe(force: bool = False, run_onboarding: bool = True) -> bool:
+    """07:00 AM IST Daily Job: Sync all active NSE/BSE equity symbols into master_symbols and onboard qualifying new IPOs/stocks."""
     global _MASTER_SYMBOLS_MTIME, _LAST_MASTER_REFRESH_TIME
     import time
     now_ts = time.time()
@@ -413,10 +628,17 @@ def refresh_master_symbols_universe(force: bool = False) -> bool:
         from database import sync_master_symbols, upsert_scanner_health
         m = _load_master_symbol_dictionary()
         
-        # 1. Fetch live NSE equity list from official daily NSE archives (catches newly listed IPOs)
+        # 1. Fetch live NSE equity list (EQUITY_L.csv) & BSE security master (catches newly listed NSE/BSE IPOs)
         live_nse = fetch_live_nse_equities()
         if live_nse:
             for item in live_nse:
+                sym = item['symbol']
+                if sym not in m:
+                    m[sym] = item
+
+        live_bse = fetch_live_bse_equities()
+        if live_bse:
+            for item in live_bse:
                 sym = item['symbol']
                 if sym not in m:
                     m[sym] = item
@@ -426,12 +648,16 @@ def refresh_master_symbols_universe(force: bool = False) -> bool:
             ok = sync_master_symbols(symbol_rows)
             _MASTER_SYMBOLS_MTIME = 0 # Force in-memory cache refresh
             _LAST_MASTER_REFRESH_TIME = now_ts
+            onboard_msg = ""
+            if run_onboarding:
+                ob = onboard_qualifying_candidates(max_candidates=25)
+                onboard_msg = f" | Onboarded: +{len(ob.get('approved', []))} approved, {len(ob.get('pending', []))} pending"
             if ok:
                 try:
-                    upsert_scanner_health("MASTER_SYMBOLS", "OK", error_msg=f"Synced {len(symbol_rows)} NSE/BSE equities")
+                    upsert_scanner_health("MASTER_SYMBOLS", "OK", error_msg=f"Synced {len(symbol_rows)} NSE/BSE equities{onboard_msg}")
                 except Exception:
                     pass
-            logger.info(f"✅ Master Symbol Refresh: Synced {len(symbol_rows)} equities into master_symbols table.")
+            logger.info(f"✅ Master Symbol Refresh: Synced {len(symbol_rows)} equities into master_symbols table{onboard_msg}.")
             return ok
         return False
     except Exception as e:

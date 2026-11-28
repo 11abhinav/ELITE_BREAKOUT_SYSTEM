@@ -1285,28 +1285,44 @@ var USER_PAGE_SIZE = 10;
     });
 
     // Safety fallback: if no panel matched, default to utab-trades-portfolio so screen is NEVER blank
+    const finalTabId = matchedPanel ? resolvedTabId : 'trades-portfolio';
+    activeUserTab = finalTabId;
     if (!matchedPanel) {
+      document.querySelectorAll('.user-tab-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-utab') === finalTabId);
+      });
       const fallback = document.getElementById('utab-trades-portfolio') || document.querySelector('.utab-panel');
       if (fallback) fallback.classList.add('active');
     }
 
+    // Persist active user tab across hard refreshes (URL hash + localStorage)
+    try {
+      localStorage.setItem('activeUserTab', finalTabId);
+    } catch (e) {}
+    try {
+      const targetHash = '#' + finalTabId;
+      if (window.location.hash !== targetHash && window.history && typeof window.history.replaceState === 'function') {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search + targetHash);
+      }
+    } catch (e) {}
+
     const now = Date.now();
-    const shouldFetch = !_activeUserTabLoadingMap[resolvedTabId] || (now - _activeUserTabLoadingMap[resolvedTabId] >= 30000);
+    const shouldFetch = !_activeUserTabLoadingMap[finalTabId] || (now - _activeUserTabLoadingMap[finalTabId] >= 30000);
     if (shouldFetch) {
-      _activeUserTabLoadingMap[resolvedTabId] = now;
-      if (resolvedTabId === 'live-signals') {
+      _activeUserTabLoadingMap[finalTabId] = now;
+      if (finalTabId === 'live-signals') {
         if (typeof fetchSignalLadder === 'function') fetchSignalLadder();
         if (typeof loadMultibaggerWatchlist === 'function') loadMultibaggerWatchlist();
-      } else if (resolvedTabId === 'trades-portfolio') {
+      } else if (finalTabId === 'trades-portfolio') {
         if (typeof ALL_TRADES !== 'undefined' && ALL_TRADES.length > 0 && typeof renderTradeTable === 'function') {
           renderTradeTable();
         }
         if (typeof loadCapitalInfo === 'function') loadCapitalInfo();
-      } else if (resolvedTabId === 'watchlist-analyzer') {
+      } else if (finalTabId === 'watchlist-analyzer') {
         if (typeof loadUserWatchlist === 'function') loadUserWatchlist(false);
         if (typeof preloadMasterSymbolsList === 'function') preloadMasterSymbolsList();
       }
-    } else if (resolvedTabId === 'trades-portfolio') {
+    } else if (finalTabId === 'trades-portfolio') {
       if (typeof ALL_TRADES !== 'undefined' && ALL_TRADES.length > 0 && typeof renderTradeTable === 'function') {
         renderTradeTable();
       }
@@ -6303,9 +6319,18 @@ window.addEventListener('DOMContentLoaded', () => {
     const sym = urlParams.get('sym');
     const alertId = urlParams.get('alert_id');
     const tab = urlParams.get('tab');
+    const hasDeepLink = !!(watchlistSym || alertId || sym);
+    let savedTab = '';
+    try {
+        savedTab = localStorage.getItem('activeUserTab') || '';
+    } catch (e) {}
+    const hashTab = (window.location.hash || '').replace(/^#/, '');
+    const targetTab = tab || (!hasDeepLink ? (hashTab || savedTab) : '');
 
-    if (tab && typeof switchUserTab === 'function') {
-        switchUserTab(tab);
+    if (targetTab && typeof switchUserTab === 'function') {
+        switchUserTab(targetTab);
+    } else if (!hasDeepLink && typeof switchUserTab === 'function') {
+        switchUserTab('trades-portfolio');
     }
 
     if (watchlistSym) {
@@ -6339,6 +6364,13 @@ window.addEventListener('DOMContentLoaded', () => {
             if (typeof switchUserTab === 'function') switchUserTab('trades-portfolio');
             hydrateAndHighlightSymbol(sym, true);
         }, 300);
+    }
+});
+
+window.addEventListener('hashchange', () => {
+    const hashTab = (window.location.hash || '').replace(/^#/, '');
+    if (hashTab && typeof switchUserTab === 'function' && hashTab !== activeUserTab) {
+        switchUserTab(hashTab);
     }
 });
 // ============================================================================

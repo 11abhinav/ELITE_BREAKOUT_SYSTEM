@@ -371,6 +371,24 @@ class ApprovedUniverseRegistry:
             except Exception as e:
                 logger.warning(f"Failed to load quarantine JSON: {e}")
 
+        # Dynamically merge approved & quarantined symbols from DB approved_universe
+        try:
+            try:
+                from app.database import get_dynamic_approved_universe, seed_approved_universe_from_json
+            except ImportError:
+                from database import get_dynamic_approved_universe, seed_approved_universe_from_json
+            dyn = get_dynamic_approved_universe()
+            if not dyn.get("approved") and not dyn.get("quarantined") and (self.clean_symbols or self.quarantined_symbols):
+                seed_approved_universe_from_json(self.clean_symbols, self.quarantined_symbols)
+            else:
+                if dyn.get("approved"):
+                    self.clean_symbols.update(dyn["approved"])
+                if dyn.get("quarantined"):
+                    self.quarantined_symbols.update(dyn["quarantined"])
+                self.clean_symbols -= self.quarantined_symbols
+        except Exception as e_du:
+            logger.debug(f"Dynamic approved_universe merge notice: {e_du}")
+
         # Dynamically merge active 7-day quarantines from PitRecoveryStatusStore
         try:
             from app.pit_recovery_cache import get_pit_recovery_store

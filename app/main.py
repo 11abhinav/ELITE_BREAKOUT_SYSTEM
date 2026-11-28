@@ -883,7 +883,7 @@ def run_all_seven_scanners_non_market_boot():
         # Governance permanently decommissioned WEALTH_ENGINE in favor of certified
         # production scanners QUALITY_COMPOUNDER and QUALITY_VALUE_RECOVERY.
         # [INVARIANT]: FILING_WATCHER is strictly excluded from boot / system restart to prevent startup delay.
-        # Runs exclusively once daily at 4:00 PM IST (16:00 IST).
+        # Runs exclusively once daily at 8:00 PM IST (20:00 IST) until all fetching needed by scanners completes.
         all_scanners = [
             ("DAILY_BUILDER", _trigger_daily_builder),
             ("TECHNICAL", _trigger_technical),
@@ -1277,7 +1277,9 @@ def run_system_scheduler():
                 if "symbol" not in df_check.columns or df_check["symbol"].isna().any():
                     return False
                 syms = set(df_check["symbol"].astype(str).str.strip().str.upper())
-                if req_symbols_886 and syms != req_symbols_886:
+                # Allow dynamic onboarding growth while still blocking truncated/corrupted snapshots
+                min_expected = min(800, len(req_symbols_886)) if req_symbols_886 else 800
+                if len(syms) < min_expected:
                     return False
                 return True
 
@@ -1575,12 +1577,12 @@ def run_system_scheduler():
     last_technical_date = now_boot.date() if (now_boot.hour > 18 or (now_boot.hour == 18 and now_boot.minute >= 15)) else None
     last_wealth_daily_date = now_boot.date() if now_boot.hour >= 17 else None
     last_quality_recovery_date = now_boot.date() if (now_boot.hour > 17 or (now_boot.hour == 17 and now_boot.minute >= 15)) else None
-    # [INVARIANT]: FILING_WATCHER runs strictly ONCE daily at 16:00 IST (4:00 PM) - never on system restart
-    last_filing_poll_date = now_boot.date() if now_boot.hour >= 16 else None
+    # [INVARIANT]: FILING_WATCHER runs strictly ONCE daily at 20:00 IST (8:00 PM) - never on system restart
+    last_filing_poll_date = now_boot.date() if now_boot.hour >= 20 else None
     
     try:
         from stock_analyzer import refresh_master_symbols_universe
-        refresh_master_symbols_universe()
+        refresh_master_symbols_universe(run_onboarding=False)
     except Exception as _msb:
         logger.warning(f"Boot master symbols refresh warning: {_msb}")
 
@@ -1780,20 +1782,20 @@ def run_system_scheduler():
             # Earnings Calendar removed — earnings data was unused and added latency.
 
         # ── 7-Day Daily Operations (Runs Mon-Sun, including weekends) ───────────
-        # 16:00 IST (4:00 PM) - Corporate Filing Watcher Daily Sweep (Runs strictly once daily 7 days a week)
-        if (now.hour > 16 or (now.hour == 16 and now.minute >= 0)) and last_filing_poll_date != now.date():
+        # 20:00 IST (8:00 PM) - Corporate Filing Watcher Daily Sweep (Runs strictly once daily 7 days a week until all fetching completes)
+        if (now.hour > 20 or (now.hour == 20 and now.minute >= 0)) and last_filing_poll_date != now.date():
             last_filing_poll_date = now.date()
             if not is_scanner_stopped("FILING_WATCHER"):
-                logger.info("🕒 SCHEDULER | [16:00 IST / 4:00 PM] Triggering FILING_WATCHER (Daily 4:00 PM Corporate Filing Sweep)")
+                logger.info("🕒 SCHEDULER | [20:00 IST / 8:00 PM] Triggering FILING_WATCHER (Daily 8:00 PM Corporate Filing Sweep)")
                 import threading
                 threading.Thread(
                     target=_trigger_filing_watcher,
-                    kwargs={"trigger_type": "SCHEDULED", "scheduler_name": "CRON_4PM"},
-                    name="FilingWatcherDaily4PM",
+                    kwargs={"trigger_type": "SCHEDULED", "scheduler_name": "CRON_8PM"},
+                    name="FilingWatcherDaily8PM",
                     daemon=True
                 ).start()
             else:
-                logger.info("⏭️ FILING_WATCHER is STOPPED by Admin. Skipping 16:00 IST (4:00 PM) run.")
+                logger.info("⏭️ FILING_WATCHER is STOPPED by Admin. Skipping 20:00 IST (8:00 PM) run.")
 
         # Midnight session rotation — triggered once on date boundary every night
         if last_rotation_date != now.date():
@@ -1826,7 +1828,7 @@ def check_scanner_staleness(now):
         "QUALITY_VALUE_RECOVERY":             "DAILY",  # runs full scan once daily at 17:15 IST
         "QUALITY_VALUE_RECOVERY_WEALTH_V1":   "DAILY",  # alias for backward compat
         "DAILY_BUILDER":                      "DAILY",
-        "FILING_WATCHER":                     "DAILY",  # corporate filings watcher (daily 16:00 IST / 4:00 PM)
+        "FILING_WATCHER":                     "DAILY",  # corporate filings watcher (daily 20:00 IST / 8:00 PM)
     }
     
     # Throttle: only run this check every 15 minutes

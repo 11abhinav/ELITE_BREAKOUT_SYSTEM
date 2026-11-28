@@ -8004,8 +8004,10 @@ def get_live_scanner_funnel():
         funnel = getattr(scanner, "last_funnel_audit", {})
         if not funnel:
             # Baseline template for UI display
+            from live_fundamental_scanner import ApprovedUniverseRegistry
+            dyn_approved = len(ApprovedUniverseRegistry().approved_symbols) or 886
             funnel = {
-                "approved_universe": 886,
+                "approved_universe": dyn_approved,
                 "fundamentally_qualified": 742,
                 "earnings_acceleration_pass": 315,
                 "technically_qualified": 181,
@@ -8512,6 +8514,18 @@ def api_symbols_master_list():
             from stock_analyzer import _load_master_symbol_dictionary
             m = _load_master_symbol_dictionary()
             res = list(m.values())
+        else:
+            # Merge DB master_symbols so newly synced NSE/BSE IPOs appear in autocomplete
+            try:
+                from database import get_all_master_symbols
+                db_m = get_all_master_symbols()
+                if db_m:
+                    seen_syms = {str(r.get("symbol", "")).upper() for r in res if r.get("symbol")}
+                    for sym_k, sym_v in db_m.items():
+                        if sym_k not in seen_syms:
+                            res.append(sym_v)
+            except Exception:
+                pass
 
         raw_bytes = json.dumps(res, default=str).encode("utf-8")
         _MASTER_LIST_RESPONSE_CACHE["timestamp"] = now
@@ -8895,15 +8909,17 @@ def api_watchlist_deep_analysis():
 @app.route("/api/v1/admin/master_symbols/refresh", methods=["POST"])
 @admin_required
 def api_admin_refresh_master_symbols():
-    """Allows Admin to manually refresh and update the master list of all NSE/BSE stocks anytime."""
+    """Allows Admin to manually refresh NSE/BSE master symbols and onboard newly qualifying IPOs/stocks."""
     try:
         from stock_analyzer import refresh_master_symbols_universe, _load_master_symbol_dictionary
-        threading.Thread(target=refresh_master_symbols_universe, daemon=True).start()
+        _MASTER_LIST_RESPONSE_CACHE["timestamp"] = 0
+        _MASTER_LIST_RESPONSE_CACHE["payload_bytes"] = None
+        threading.Thread(target=refresh_master_symbols_universe, kwargs={"force": True, "run_onboarding": True}, daemon=True).start()
         m = _load_master_symbol_dictionary()
         count = len(m) if m else 0
         return jsonify({
             "success": True,
-            "message": f"Master Symbol Registry update initiated in background for {count} active equities!",
+            "message": f"Master Symbol Registry & Qualifying Stock Onboarding initiated in background ({count} base equities)!",
             "count": count
         })
     except Exception as e:

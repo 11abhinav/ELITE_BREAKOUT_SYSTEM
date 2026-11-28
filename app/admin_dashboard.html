@@ -5440,17 +5440,33 @@ function changeAdminPage(type, delta) {
       });
 
       // Safety fallback: if no panel matched, default to tab-signals-trades so screen is NEVER blank
+      const finalTabId = matchedPanel ? resolvedTabId : 'signals-trades';
+      activeAdminTab = finalTabId;
       if (!matchedPanel) {
+        document.querySelectorAll('.admin-tab-btn').forEach(btn => {
+          btn.classList.toggle('active', btn.getAttribute('data-tab') === finalTabId);
+        });
         const fallbackPanel = document.getElementById('tab-signals-trades') || document.querySelector('.tab-panel');
         if (fallbackPanel) {
           fallbackPanel.classList.add('active');
         }
       }
 
+      // Persist active tab across hard refreshes (URL hash + localStorage)
+      try {
+        localStorage.setItem('activeAdminTab', finalTabId);
+      } catch (e) {}
+      try {
+        const targetHash = '#' + finalTabId;
+        if (window.location.hash !== targetHash && window.history && typeof window.history.replaceState === 'function') {
+          window.history.replaceState(null, '', window.location.pathname + window.location.search + targetHash);
+        }
+      } catch (e) {}
+
       // Allow browser to paint tab switch immediately with 0ms freeze
       requestAnimationFrame(() => {
         setTimeout(() => {
-          triggerActiveTabFetch(resolvedTabId);
+          triggerActiveTabFetch(finalTabId);
         }, 0);
       });
     }
@@ -16280,10 +16296,7 @@ async function fetchStockDataHealth(force = false) {
   }
 }
 
-function setSdhFilter(filterType) {
-  SDH_ACTIVE_FILTER = filterType;
-  SDH_CURRENT_PAGE = 1;
-
+function _applySdhFilterBtnStyles(filterType) {
   const btnAll = document.getElementById('sdh-filter-btn-all');
   const btnStale = document.getElementById('sdh-filter-btn-stale');
   const btnFresh = document.getElementById('sdh-filter-btn-fresh');
@@ -16294,6 +16307,40 @@ function setSdhFilter(filterType) {
   if (btnAll) btnAll.style.cssText = (filterType === 'ALL') ? activeStyle : inactiveStyle;
   if (btnStale) btnStale.style.cssText = (filterType === 'STALE') ? activeStyle : inactiveStyle;
   if (btnFresh) btnFresh.style.cssText = (filterType === 'FRESH') ? activeStyle : inactiveStyle;
+}
+
+function initSdhPersistedState() {
+  try {
+    const savedFilter = localStorage.getItem('sdhActiveFilter');
+    if (savedFilter === 'ALL' || savedFilter === 'STALE' || savedFilter === 'FRESH') {
+      SDH_ACTIVE_FILTER = savedFilter;
+      _applySdhFilterBtnStyles(savedFilter);
+    }
+    const savedPageSize = localStorage.getItem('sdhPageSize');
+    if (savedPageSize !== null) {
+      const parsedSize = parseInt(savedPageSize, 10);
+      if (!Number.isNaN(parsedSize) && parsedSize >= 0) {
+        SDH_PAGE_SIZE = parsedSize;
+        const sizeSel = document.getElementById('sdhPageSizeSelect');
+        if (sizeSel) sizeSel.value = String(parsedSize);
+      }
+    }
+    const savedPage = parseInt(localStorage.getItem('sdhCurrentPage') || '', 10);
+    if (!Number.isNaN(savedPage) && savedPage >= 1) {
+      SDH_CURRENT_PAGE = savedPage;
+    }
+  } catch (e) {}
+}
+
+function setSdhFilter(filterType) {
+  SDH_ACTIVE_FILTER = filterType;
+  SDH_CURRENT_PAGE = 1;
+  try {
+    localStorage.setItem('sdhActiveFilter', filterType);
+    localStorage.setItem('sdhCurrentPage', '1');
+  } catch (e) {}
+
+  _applySdhFilterBtnStyles(filterType);
 
   renderStockDataHealthTable();
 }
@@ -16304,12 +16351,17 @@ function filterStockDataHealth() {
 
 function onSdhFilterChange() {
   SDH_CURRENT_PAGE = 1;
+  try { localStorage.setItem('sdhCurrentPage', '1'); } catch (e) {}
   renderStockDataHealthTable();
 }
 
 function onSdhPageSizeChange(val) {
   SDH_PAGE_SIZE = parseInt(val, 10);
   SDH_CURRENT_PAGE = 1;
+  try {
+    localStorage.setItem('sdhPageSize', String(SDH_PAGE_SIZE));
+    localStorage.setItem('sdhCurrentPage', '1');
+  } catch (e) {}
   renderStockDataHealthTable();
 }
 
@@ -16320,6 +16372,7 @@ function changeSdhPage(delta) {
 function setSdhPage(p) {
   const totalPages = SDH_PAGE_SIZE > 0 ? (Math.ceil(SDH_FILTERED_ITEMS.length / SDH_PAGE_SIZE) || 1) : 1;
   SDH_CURRENT_PAGE = Math.max(1, Math.min(p, totalPages));
+  try { localStorage.setItem('sdhCurrentPage', String(SDH_CURRENT_PAGE)); } catch (e) {}
   renderStockDataHealthTable();
 }
 
@@ -19002,12 +19055,28 @@ function exportConfluenceMatrixCSV() {
 
 // Initial watchlist & database summary load
 document.addEventListener('DOMContentLoaded', () => {
+  if (typeof initSdhPersistedState === 'function') {
+    initSdhPersistedState();
+  }
   const urlParams = new URLSearchParams(window.location.search);
-  const requestedTab = urlParams.get('tab') || window.location.hash.replace('#', '');
+  const hasDeepLink = !!(urlParams.get('watchlist_sym') || urlParams.get('alert_id') || urlParams.get('sym'));
+  let savedTab = '';
+  try {
+    savedTab = localStorage.getItem('activeAdminTab') || '';
+  } catch (e) {}
+  const hashTab = (window.location.hash || '').replace(/^#/, '');
+  const requestedTab = urlParams.get('tab') || (!hasDeepLink ? (hashTab || savedTab) : '');
   if (requestedTab && typeof switchAdminTab === 'function') {
     switchAdminTab(requestedTab);
-  } else if (typeof switchAdminTab === 'function') {
+  } else if (!hasDeepLink && typeof switchAdminTab === 'function') {
     switchAdminTab('signals-trades');
+  }
+});
+
+window.addEventListener('hashchange', () => {
+  const hashTab = (window.location.hash || '').replace(/^#/, '');
+  if (hashTab && typeof switchAdminTab === 'function' && hashTab !== activeAdminTab) {
+    switchAdminTab(hashTab);
   }
 });
 
