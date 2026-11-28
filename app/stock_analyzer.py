@@ -620,6 +620,13 @@ def onboard_qualifying_candidates(max_candidates: int = None) -> dict:
             upsert_approved_universe_entries(db_entries)
         if summary["approved"]:
             _atomic_update_universe_json(CLEAN_UNIVERSE_JSON, set(summary["approved"]))
+            if watcher is not None:
+                try:
+                    watcher.registry = ApprovedUniverseRegistry()
+                    watcher.approved_symbols = sorted(list(watcher.registry.approved_symbols))
+                    watcher.invalidate_and_rebuild_snapshot()
+                except Exception as _sre:
+                    logger.warning(f"⚠️ Onboarding canonical snapshot rebuild notice: {_sre}")
         if summary["quarantined"]:
             _atomic_update_universe_json(QUARANTINE_JSON, set(summary["quarantined"]))
 
