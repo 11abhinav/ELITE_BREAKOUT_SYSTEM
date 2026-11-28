@@ -1971,6 +1971,7 @@ class LiveFundamentalBuyScanner:
 
             # [RULE 67 CHANGE-RATIONALE: Fundamental pre-recovery sweep decoupled from live trading scanners to prevent multi-minute blocking network stalls. Handled exclusively by background FILING_WATCHER.]
 
+            self.universe_registry = ApprovedUniverseRegistry()
             target_symbols = list(market_data_map.keys()) if market_data_map is not None else list(self.universe_registry.approved_symbols)
             # [RULE 67 CHANGE-RATIONALE: 7-Day Quarantine Filter for FUNDAMENTAL Scanner]
             # Stocks under active 7-day quarantine (data genuinely missing everywhere, e.g. CONFIRMED_NO_DATA_ANYWHERE)
@@ -4541,6 +4542,7 @@ class QualityCompounderValueV2Scanner:
 
         # ── PRE-FLIGHT UNIVERSE HEALTH & VALUATION COMPLETENESS GATE ──────────────
         # Explicit universe & PIT lineage tracking (§1, §2)
+        self.universe_registry = ApprovedUniverseRegistry()
         approved_univ = sorted(list(self.universe_registry.approved_symbols))
         pit_symbols_set = set(pit_df['symbol'].astype(str).str.strip().str.upper())
         if approved_univ and any(s in pit_symbols_set for s in approved_univ):
@@ -7808,6 +7810,7 @@ class QualityValueRecoveryScanner:
                             complete_scanner_execution_run(exec_run_ctx, exception=RuntimeError("PIT_DATASET_UNAVAILABLE"))
                         return {"status": "FAILED", "error": "PIT_DATASET_UNAVAILABLE"}
 
+                    self.universe_registry = ApprovedUniverseRegistry()
                     approved_univ = sorted(list(self.universe_registry.approved_symbols))
                     try:
                         from database import get_active_cooloff_symbols

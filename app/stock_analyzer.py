@@ -624,7 +624,7 @@ def onboard_qualifying_candidates(max_candidates: int = None) -> dict:
                 try:
                     watcher.registry = ApprovedUniverseRegistry()
                     watcher.approved_symbols = sorted(list(watcher.registry.approved_symbols))
-                    watcher.invalidate_and_rebuild_snapshot()
+                    watcher.invalidate_and_rebuild_snapshot(symbol=summary["approved"])
                 except Exception as _sre:
                     logger.warning(f"⚠️ Onboarding canonical snapshot rebuild notice: {_sre}")
         if summary["quarantined"]:
