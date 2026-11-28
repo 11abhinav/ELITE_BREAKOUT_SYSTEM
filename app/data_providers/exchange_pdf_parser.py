@@ -257,27 +257,58 @@ def _ocr_image_with_osd(img: "Image.Image", timeout: float = 12.0, prefer_180: b
     return best_txt
 
 
-def _render_page_image_fast(pdf_path: str, page_idx: int, timeout: float = 6.0, dpi: int = 150) -> Optional["Image.Image"]:
-    """Renders a composite full-page PNG via `pdftoppm` for multi-strip scanned PDFs."""
+def _page_box_size(page_obj: Any) -> Optional[Tuple[float, float]]:
+    """Safely extracts (width, height) in points from a PDF page's mediabox if present."""
+    mb = getattr(page_obj, "mediabox", None)
+    if mb is not None:
+        try:
+            return (float(mb.width), float(mb.height))
+        except Exception:
+            pass
+    return None
+
+
+def _render_page_image_fast(
+    pdf_path: str,
+    page_idx: int,
+    timeout: float = 18.0,
+    dpi: int = 175,
+    page_size: Optional[Tuple[float, float]] = None,
+) -> Optional["Image.Image"]:
+    """Renders a composite full-page PNG via `pdftoppm`, scaling DPI safely to MediaBox size."""
     if not _OCR_AVAILABLE or not _HAS_PDFTOPPM or not pdf_path:
         return None
+    eff_dpi = dpi
+    if page_size and max(page_size[0], page_size[1]) > 100:
+        # Huge scanned pages (e.g. 1567x2219 pts) blow up to 20MP at 175 DPI and time out pdftoppm;
+        # cap target long edge to ~2050 px (clamped >= 72 DPI) so 1:1 raster extraction finishes in ~1-2s.
+        eff_dpi = max(72, min(dpi, int(round(2050.0 * 72.0 / max(page_size[0], page_size[1])))))
+    eff_timeout = max(timeout, 20.0)
     tmp_dir = None
     try:
         tmp_dir = tempfile.mkdtemp(prefix="pdfppm_")
         out_prefix = os.path.join(tmp_dir, "page")
         p1 = str(page_idx + 1)
         res = subprocess.run(
-            ["pdftoppm", "-png", "-r", str(dpi), "-singlefile", "-f", p1, "-l", p1, pdf_path, out_prefix],
+            ["pdftoppm", "-png", "-gray", "-r", str(eff_dpi), "-singlefile", "-f", p1, "-l", p1, pdf_path, out_prefix],
             capture_output=True,
-            timeout=timeout,
+            timeout=eff_timeout,
             check=False,
         )
         png_path = f"{out_prefix}.png"
+        if res.returncode != 0 or not os.path.exists(png_path):
+            res = subprocess.run(
+                ["pdftoppm", "-png", "-r", str(eff_dpi), "-singlefile", "-f", p1, "-l", p1, pdf_path, out_prefix],
+                capture_output=True,
+                timeout=eff_timeout,
+                check=False,
+            )
         if res.returncode == 0 and os.path.exists(png_path):
             with Image.open(png_path) as im:
                 return im.copy()
-    except Exception:
-        pass
+        logger.info(f"⚠️ [PDF_PARSER: RENDER_FAIL] p{page_idx+1} dpi={eff_dpi} rc={res.returncode}")
+    except Exception as _r_err:
+        logger.info(f"⚠️ [PDF_PARSER: RENDER_ERR] p{page_idx+1} dpi={eff_dpi}: {_r_err}")
     finally:
         if tmp_dir:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1458,7 +1489,7 @@ class ExchangePdfParser:
                         break
                     ocr_attempted_pages.add(p_idx)
                     ocr_page_text = ""
-                    comp_img = _render_page_image_fast(tmp_pdf_path, p_idx, timeout=8.0, dpi=150) if tmp_pdf_path else None
+                    comp_img = _render_page_image_fast(tmp_pdf_path, p_idx, timeout=20.0, dpi=150, page_size=_page_box_size(reader.pages[p_idx])) if tmp_pdf_path else None
                     if comp_img is not None:
                         try:
                             if comp_img.width > 1600 or comp_img.height > 2000:
@@ -1557,8 +1588,13 @@ class ExchangePdfParser:
         t_start = time.time()
         for page_idx in candidate_page_indices:
             page = reader.pages[page_idx]
+            has_cons = any(r.consolidation == ConsolidationType.CONSOLIDATED for r in records)
+            has_std = any(r.consolidation == ConsolidationType.STANDALONE for r in records)
+            if has_cons and has_std:
+                break
+
             _p3_elapsed = time.time() - t_start
-            if (records and _p3_elapsed > 25.0) or _p3_elapsed > 135.0 or (_p3_elapsed > 110.0 and time.time() - t_parse_start > 165.0):
+            if (records and has_cons and _p3_elapsed > 25.0) or (records and _p3_elapsed > 95.0) or _p3_elapsed > 140.0 or (_p3_elapsed > 110.0 and time.time() - t_parse_start > 165.0):
                 if records:
                     logger.info(
                         f"✅ [PDF_PARSER] {symbol}: Extracted {len(records)} record(s); "
@@ -1569,12 +1605,6 @@ class ExchangePdfParser:
                         f"⚠️ [PDF_PARSER] {symbol}: Exceeded parse budget on page {page_idx+1} "
                         f"(0 records extracted). Breaking early."
                     )
-                break
-
-            # Smart early exit: finish immediately if both Consolidated and Standalone statements were extracted
-            has_cons = any(r.consolidation == ConsolidationType.CONSOLIDATED for r in records)
-            has_std = any(r.consolidation == ConsolidationType.STANDALONE for r in records)
-            if has_cons and has_std:
                 break
 
             if page_idx in cached_page_texts:
@@ -1593,7 +1623,8 @@ class ExchangePdfParser:
                 if (not (has_cons and has_std)) and _OCR_AVAILABLE and tmp_pdf_path and page_idx >= 1 and _p3_elapsed < 165.0 and (time.time() - t_parse_start < 175.0):
                     try:
                         ocr_attempted_pages.add(page_idx)
-                        _p3_img = _render_page_image_fast(tmp_pdf_path, page_idx, timeout=8.0, dpi=175)
+                        _p3_img = _render_page_image_fast(tmp_pdf_path, page_idx, timeout=20.0, dpi=175, page_size=_page_box_size(page))
+                        _p3_ocr = ""
                         if _p3_img is not None:
                             if _p3_img.width > 1550 or _p3_img.height > 2050:
                                 _p3_img.thumbnail((1550, 2050))
@@ -1601,9 +1632,9 @@ class ExchangePdfParser:
                             if _p3_ocr and not _is_scanned_or_sig_only(_p3_ocr):
                                 text = _p3_ocr.strip()
                                 cached_page_texts[page_idx] = text
-                            logger.info(
-                                f"🔍 [PDF_PARSER: SCAN_OCR] {symbol} p{page_idx+1}: chars={len(_p3_ocr.strip() if _p3_ocr else '')}"
-                            )
+                        logger.info(
+                            f"🔍 [PDF_PARSER: SCAN_OCR] {symbol} p{page_idx+1}: img={_p3_img.size if _p3_img else None}, chars={len(_p3_ocr.strip() if _p3_ocr else '')}"
+                        )
                     except Exception as _scan_ocr_err:
                         logger.info(f"⚠️ [PDF_PARSER: SCAN_OCR_ERR] {symbol} p{page_idx+1}: {_scan_ocr_err}")
                 if _is_scanned_or_sig_only(text):
@@ -1725,7 +1756,7 @@ class ExchangePdfParser:
                     try:
                         ocr_attempted_pages.add(page_idx)
                         _fresh_ocr = ""
-                        _comp_img = _render_page_image_fast(tmp_pdf_path, page_idx, timeout=8.0, dpi=175)
+                        _comp_img = _render_page_image_fast(tmp_pdf_path, page_idx, timeout=20.0, dpi=175, page_size=_page_box_size(page))
                         if _comp_img is not None:
                             if _comp_img.width > 1550 or _comp_img.height > 2050:
                                 _comp_img.thumbnail((1550, 2050))
@@ -2037,7 +2068,8 @@ class ExchangePdfParser:
                 ]) and 2 <= len(_rl_nums) <= 8:
                     row_col_counts.append(len(_rl_nums))
             if row_col_counts:
-                row_mode_cols = Counter(row_col_counts).most_common(1)[0][0]
+                _wide_cols = [c for c in row_col_counts if c >= 4]
+                row_mode_cols = Counter(_wide_cols if _wide_cols else row_col_counts).most_common(1)[0][0]
                 if row_mode_cols > num_cols:
                     num_cols = row_mode_cols
                 col_idx = 0
@@ -2132,13 +2164,15 @@ class ExchangePdfParser:
                 if "(gross)" in line_lower and "net" not in line_lower:
                     continue
 
-                # Col 0 is always the latest reporting period in SEBI Reg 33 format
+                # Col 0 is always the latest reporting period in SEBI Reg 33 format.
+                # Only skip nums[0] if there is literally 1 leading integer serial/note ref (<= 35)
+                # directly before all num_cols columns; never shift right with nums[-num_cols] when
+                # wrapped headers underestimate num_cols (which previously picked H1 Col 5 over Q2 Col 0).
                 if _used_nextline_col0:
                     last_val = nums[0]
-                elif len(nums) >= num_cols:
-                    last_val = nums[-num_cols]
+                elif num_cols >= 4 and len(nums) == num_cols + 1 and abs(nums[0]) <= 35 and abs(nums[0] - int(nums[0])) < 1e-6:
+                    last_val = nums[1]
                 elif len(nums) >= 1:
-                    # In OCR-recovered tables or non-standard column counts, Col 0 is the first column
                     last_val = nums[0]
                 else:
                     continue

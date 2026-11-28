@@ -1,13 +1,13 @@
 {
   "BSE": {
     "source_name": "BSE",
-    "last_successful_check_at": "2026-11-28T20:32:04.644736",
+    "last_successful_check_at": "2026-11-28T21:12:21.924776",
     "latest_filing_timestamp": null,
     "symbols": {}
   },
   "NSE": {
     "source_name": "NSE",
-    "last_successful_check_at": "2026-11-28T20:32:04.644736",
+    "last_successful_check_at": "2026-11-28T21:12:21.924776",
     "latest_filing_timestamp": null,
     "symbols": {}
   }

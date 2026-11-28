@@ -324,3 +324,69 @@ Total Income | 76,545 | 78,017 | 60,100 | 154,562 | 126,189 | 249,458
         assert abs(rec.revenue - 760.86) < 0.01
         assert abs(rec.net_profit - 17.20) < 0.01
         assert abs(rec.eps - 7.46) < 0.01
+
+    def test_large_mediabox_dynamic_dpi_and_wrapped_header_col0(self):
+        """
+        Verifies:
+        1. _render_page_image_fast scales huge MediaBox (1567x2219 pts) down to 72 DPI with -gray and >=20s timeout
+           so pdftoppm never blows up to 20MP and times out.
+        2. Wrapped 2-date header ('30-Sep-2026 30-Jun-2026') with 6-column rows picks Col 0 (Q2 Sep 2026)
+           instead of Col 5 (H1 Sep 2025) via stale nums[-num_cols] slicing.
+        """
+        import io
+        from unittest.mock import patch, MagicMock
+        from PIL import Image
+        import PyPDF2
+        import app.data_providers.exchange_pdf_parser as epp
+
+        recorded_cmds = []
+        recorded_timeouts = []
+
+        def fake_run(cmd, capture_output=True, timeout=None, check=False):
+            recorded_cmds.append(cmd)
+            recorded_timeouts.append(timeout)
+            # Create the expected PNG file at cmd[-1] + ".png"
+            out_png = cmd[-1] + ".png"
+            Image.new("L", (100, 140), 255).save(out_png)
+            m = MagicMock()
+            m.returncode = 0
+            return m
+
+        with patch.object(epp, "_OCR_AVAILABLE", True), \
+             patch.object(epp, "_HAS_PDFTOPPM", True), \
+             patch.object(epp.subprocess, "run", side_effect=fake_run):
+            img = epp._render_page_image_fast("/tmp/fake.pdf", 2, timeout=8.0, dpi=175, page_size=(1567.0, 2219.0))
+
+        assert img is not None
+        assert recorded_cmds and "-gray" in recorded_cmds[0]
+        r_idx = recorded_cmds[0].index("-r")
+        assert int(recorded_cmds[0][r_idx + 1]) == 72
+        assert recorded_timeouts[0] >= 20.0
+
+        writer = PyPDF2.PdfWriter()
+        writer.add_blank_page(width=600, height=840)
+        writer.add_blank_page(width=600, height=840)
+        buf = io.BytesIO()
+        writer.write(buf)
+        pdf_bytes = buf.getvalue()
+
+        ocr_text = """TEST WRAPPED HEADER LTD
+STANDALONE UNAUDITED FINANCIAL RESULTS FOR QUARTER ENDED 30TH SEPTEMBER 2026
+(Amount in Rs./lakhs)
+30-Sep-2026 30-Jun-2026
+Total Income (I+II) 7,442.44 0.20 5,962.53 7,442.64 5,962.71 13,549.21
+Total Expenses 61.33 50.61 68.50 111.94 107.62 371.01
+Profit/(Loss) before tax 87,608.84 (50.41) 5,894.03 87,558.43 5,855.09 13,160.84
+Profit/(Loss) after tax 87,556.36 (49.49) 5,882.01 87,506.87 5,843.83 13,135.77
+"""
+        parser = ExchangePdfParser()
+        dummy_img = Image.new("RGB", (800, 1000))
+        with patch.object(epp, "_OCR_AVAILABLE", True), \
+             patch.object(epp, "_HAS_PDFTOPPM", True), \
+             patch.object(epp, "_render_page_image_fast", return_value=dummy_img), \
+             patch.object(epp, "_ocr_image_with_osd", return_value=ocr_text):
+            recs = parser.parse_sebi_reg33_pdf(pdf_bytes, symbol="TESTWRAP")
+
+        assert len(recs) == 1
+        assert abs(recs[0].revenue - 74.4244) < 0.01
+        assert abs(recs[0].net_profit - 875.5636) < 0.01
