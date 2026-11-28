@@ -494,10 +494,10 @@ def _collect_daily_qualifying_symbols() -> dict:
     return qualifying
 
 
-def onboard_qualifying_candidates(max_candidates: int = 25) -> dict:
+def onboard_qualifying_candidates(max_candidates: int = None) -> dict:
     """
     Daily IPO / New Stock Onboarding Gate:
-    Checks NSE/BSE stocks meeting Daily Builder criteria that are not yet in ApprovedUniverseRegistry.
+    Checks all NSE/BSE stocks meeting Daily Builder criteria that are not yet in ApprovedUniverseRegistry.
     Requires: (1) Upstox instrument mapping, (2) >=20 trading days of real Upstox 1D candles with no unadjusted split spike,
     and (3) exchange filing ingestion (NSE/BSE). Promotes passing symbols into approved_universe DB & JSON.
     """
@@ -514,7 +514,9 @@ def onboard_qualifying_candidates(max_candidates: int = 25) -> dict:
         registry = ApprovedUniverseRegistry()
         existing = registry.clean_symbols | registry.quarantined_symbols
         qualifying_map = _collect_daily_qualifying_symbols()
-        candidates = sorted(set(qualifying_map.keys()) - existing)[:max_candidates]
+        candidates = sorted(set(qualifying_map.keys()) - existing)
+        if max_candidates is not None and max_candidates > 0:
+            candidates = candidates[:max_candidates]
         if not candidates:
             return summary
 
@@ -557,6 +559,7 @@ def onboard_qualifying_candidates(max_candidates: int = 25) -> dict:
             except Exception as _he:
                 logger.debug(f"Onboarding Upstox batch candle fetch warning: {_he}")
 
+        filing_candidates = []
         for sym in mapped_candidates:
             ex = qualifying_map.get(sym, "NSE")
             df_h = hist_map.get(sym)
@@ -578,14 +581,24 @@ def onboard_qualifying_candidates(max_candidates: int = 25) -> dict:
                 db_entries.append({"symbol": sym, "exchange": ex, "status": "QUARANTINED", "reason": f"Unadjusted split/price spike ({max_jump:.1%})"})
                 continue
 
-            # Gate 3: Exchange filing hydration (NSE/BSE)
+            filing_candidates.append(sym)
+
+        # Gate 3: Concurrent batch exchange filing hydration (NSE/BSE) for all candle-validated candidates
+        if filing_candidates and watcher is not None:
+            missing_pit_syms = [
+                s for s in filing_candidates
+                if not os.path.exists(os.path.join("data", "pit_raw_filings", f"{s}.json"))
+            ]
+            if missing_pit_syms:
+                try:
+                    watcher.poll_exchange_filings(target_symbols=missing_pit_syms, max_workers=6)
+                except Exception as _we:
+                    logger.debug(f"Onboarding batch filing poll warning: {_we}")
+
+        for sym in filing_candidates:
+            ex = qualifying_map.get(sym, "NSE")
             pit_ok = False
             pit_file = os.path.join("data", "pit_raw_filings", f"{sym}.json")
-            if watcher is not None:
-                try:
-                    watcher.poll_exchange_filings(target_symbols=[sym], max_workers=2)
-                except Exception as _we:
-                    logger.debug(f"Onboarding filing poll warning for {sym}: {_we}")
             if os.path.exists(pit_file):
                 try:
                     with open(pit_file, "r", encoding="utf-8") as pf:
@@ -657,7 +670,7 @@ def refresh_master_symbols_universe(force: bool = False, run_onboarding: bool = 
             _LAST_MASTER_REFRESH_TIME = now_ts
             onboard_msg = ""
             if run_onboarding:
-                ob = onboard_qualifying_candidates(max_candidates=25)
+                ob = onboard_qualifying_candidates()
                 onboard_msg = f" | Onboarded: +{len(ob.get('approved', []))} approved, {len(ob.get('pending', []))} pending"
             if ok:
                 try:
