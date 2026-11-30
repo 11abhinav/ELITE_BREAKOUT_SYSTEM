@@ -990,6 +990,7 @@ class FinancialFilingWatcher:
         max_workers: Optional[int] = None,
         run_ctx: Optional[Any] = None,
         force_backfill: bool = False,
+        rebuild_on_batch: bool = True,
     ) -> List[Dict[str, Any]]:
         """
         Actively polls exchange sources (NSE XBRL API, BSE Corporate API, and FundamentalSourceRouter)
@@ -2506,22 +2507,32 @@ class FinancialFilingWatcher:
                         with events_lock:
                             synced_symbols.update(to_sync_syms_batch)
                         # Rebuild canonical snapshot delta and upload bundle + parquet to Postgres DB
-                        try:
-                            self.invalidate_and_rebuild_snapshot(symbol=to_sync_syms_batch, run_ctx=run_ctx)
-                            logger.info(
-                                f"💾 [filling scanner] [BATCH {b_num} DB SYNC: {sync_reason}] Persisted {len(to_sync_syms_batch)} stocks to Postgres DB: "
-                                f"Rebuilt canonical snapshot delta & uploaded raw bundle. Stocks: {to_sync_syms_batch[:8]}..."
-                            )
-                        except Exception as _snap_rebuild_err:
-                            logger.warning(f"[filling scanner] Batch snapshot rebuild note: {_snap_rebuild_err}")
+                        if rebuild_on_batch:
+                            try:
+                                self.invalidate_and_rebuild_snapshot(symbol=to_sync_syms_batch, run_ctx=run_ctx)
+                                logger.info(
+                                    f"💾 [filling scanner] [BATCH {b_num} DB SYNC: {sync_reason}] Persisted {len(to_sync_syms_batch)} stocks to Postgres DB: "
+                                    f"Rebuilt canonical snapshot delta & uploaded raw bundle. Stocks: {to_sync_syms_batch[:8]}..."
+                                )
+                            except Exception as _snap_rebuild_err:
+                                logger.warning(f"[filling scanner] Batch snapshot rebuild note: {_snap_rebuild_err}")
+                                try:
+                                    try:
+                                        from app.database import upload_pit_raw_bundle_to_db
+                                    except ImportError:
+                                        from database import upload_pit_raw_bundle_to_db
+                                    upload_pit_raw_bundle_to_db()
+                                except Exception as _up_batch_err:
+                                    logger.warning(f"[filling scanner] Batch raw bundle fallback upload note: {_up_batch_err}")
+                        else:
                             try:
                                 try:
                                     from app.database import upload_pit_raw_bundle_to_db
                                 except ImportError:
                                     from database import upload_pit_raw_bundle_to_db
                                 upload_pit_raw_bundle_to_db()
-                            except Exception as _up_batch_err:
-                                logger.warning(f"[filling scanner] Batch raw bundle fallback upload note: {_up_batch_err}")
+                            except Exception:
+                                pass
 
                         logger.info(
                             f"💾 [filling scanner] [BATCH {b_num} DB SYNC COMPLETE: {sync_reason}] [{curr_c}/{total_syms}] ({pct}%) | "
@@ -2659,12 +2670,14 @@ class FinancialFilingWatcher:
         all_disc_syms = {str(e.get("symbol")).strip().upper() for e in discovered_events if e.get("symbol")}
         unrebuilt = sorted(list((all_disc_syms | set(remaining_syms) | actually_fetched_syms) - synced_symbols))
 
-        if unrebuilt:
+        if unrebuilt and rebuild_on_batch:
             logger.info(f"🔄 [filling scanner] Running final snapshot rebuild for {len(unrebuilt)} remaining fetched symbols: {unrebuilt[:10]}...")
             try:
                 self.invalidate_and_rebuild_snapshot(symbol=unrebuilt, as_of_date=as_of_date, run_ctx=run_ctx)
             except Exception as auto_rb_err:
                 logger.warning(f"[filling scanner] Final snapshot rebuild error: {auto_rb_err}")
+        elif not rebuild_on_batch:
+            logger.info(f"✅ [filling scanner] Raw filing poll finished for {actually_fetched_final} stocks (deferred snapshot rebuild to caller).")
         else:
             logger.info(f"✅ [filling scanner] All {actually_fetched_final} fetched stocks are fully synced and rebuilt in DB.")
 

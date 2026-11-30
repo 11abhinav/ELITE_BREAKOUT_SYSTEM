@@ -189,13 +189,27 @@ REQUIRED_SCHEMA_COLS = [
 
 def load_required_universe(universe_path: Optional[str] = None) -> Set[str]:
     path = universe_path or os.getenv("REQUIRED_UNIVERSE_PATH", REQUIRED_UNIVERSE_PATH)
+    syms: Set[str] = set()
     if os.path.exists(path):
         try:
             with open(path) as f:
-                return set(s.upper() for s in json.load(f)["symbols"])
+                syms = set(s.upper() for s in json.load(f)["symbols"])
         except Exception as e:
             logger.warning(f"Could not load required universe from {path}: {e}")
-    return set()
+    if universe_path is None:
+        try:
+            try:
+                from app.database import get_dynamic_approved_universe
+            except ImportError:
+                from database import get_dynamic_approved_universe
+            dyn = get_dynamic_approved_universe()
+            if dyn.get("approved"):
+                syms.update(dyn["approved"])
+            if dyn.get("quarantined"):
+                syms -= dyn["quarantined"]
+        except Exception:
+            pass
+    return syms
 
 def validate_canonical_snapshot_exact(
     df: pd.DataFrame,

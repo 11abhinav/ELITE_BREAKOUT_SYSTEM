@@ -620,7 +620,7 @@ def onboard_qualifying_candidates(max_candidates: int = None, newly_added_master
             if missing_pit_syms:
                 logger.info(f"🌐 [UNIVERSE ONBOARDING] Gate 3: Polling NSE/BSE exchange filings for {len(missing_pit_syms)} candidates: {missing_pit_syms[:25]}")
                 try:
-                    watcher.poll_exchange_filings(target_symbols=missing_pit_syms, max_workers=6)
+                    watcher.poll_exchange_filings(target_symbols=missing_pit_syms, max_workers=6, rebuild_on_batch=False)
                 except Exception as _we:
                     logger.debug(f"Onboarding batch filing poll warning: {_we}")
 
