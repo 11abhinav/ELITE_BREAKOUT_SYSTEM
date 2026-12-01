@@ -11539,10 +11539,13 @@ def _find_missing_fundamental_fields(row: Optional[Dict[str, Any]], friendly: bo
     is_bfsi = _safe_is_bfsi(row)
     listing_age = _safe_listing_age(row)
 
-    if _is_missing_metric_val(row.get("roce_5y_avg")) and _is_missing_metric_val(row.get("roce")):
+    if is_bfsi:
+        if _is_missing_metric_val(row.get("roe_5y_avg")) and _is_missing_metric_val(row.get("roe")):
+            missing.append("ROE (Return on Equity)" if friendly else "ROE")
+    elif _is_missing_metric_val(row.get("roce_5y_avg")) and _is_missing_metric_val(row.get("roce")):
         missing.append("ROCE (Return on Capital)" if friendly else "ROCE")
     if listing_age >= 5.0:
-        if _is_missing_metric_val(row.get("sales_cagr_5y")):
+        if not is_bfsi and _is_missing_metric_val(row.get("sales_cagr_5y")):
             missing.append("5-Year Sales Growth" if friendly else "sales_cagr_5y")
         raw_pat_cagr = row.get("pat_cagr_5y")
         is_base_loss = (row.get("pat_base_year_loss") is True) or (
