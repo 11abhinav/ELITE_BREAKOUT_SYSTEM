@@ -1788,6 +1788,7 @@ class NseXbrlProvider:
         symbol: str,
         statement_basis: Optional[ConsolidationType] = None,
         min_period_end_date: Optional[str] = None,
+        skip_keys: Optional[Set[Tuple[str, str, str]]] = None,
     ) -> List[RawFinancialRecord]:
         """
         Executes the two-layer discovery and XBRL ingestion pipeline for symbol:
@@ -1812,6 +1813,13 @@ class NseXbrlProvider:
             to_d = _parse_date_to_iso(f.get("toDate") or f.get("period_end_date"))
             if min_period_end_date and to_d and to_d < min_period_end_date:
                 continue
+
+            re_ind = str(f.get("reInd") or "N")
+            if skip_keys and to_d and re_ind.upper() != "Y":
+                _b_str = "STANDALONE" if ("standalone" in str(f.get("consolidated", "")).lower() or "non-consolidated" in str(f.get("consolidated", "")).lower()) else "CONSOLIDATED"
+                _p_str = _period_type(f, to_d)
+                if (to_d, _b_str, _p_str) in skip_keys:
+                    continue
 
             xbrl_url = f.get("xbrl")
             if not xbrl_url:

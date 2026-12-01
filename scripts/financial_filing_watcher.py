@@ -1906,7 +1906,22 @@ class FinancialFilingWatcher:
                         logger.info(f"🔍 [filling scanner] {sym_u}: Polling Tier-1 NSE XBRL results (cutoff={min_cutoff})...")
                         if hasattr(nse_prov, "_discovered_cache") and (needs_bootstrap or not has_latest_concluded_quarter):
                             nse_prov._discovered_cache.pop(sym_u, None)
-                        nse_records = nse_prov.fetch_raw_financials(sym_u, min_period_end_date=min_cutoff)
+                        _existing_valid_keys = set()
+                        for _lr in _ldata:
+                            if not isinstance(_lr, dict):
+                                continue
+                            _lp = _normalize_iso_date(str(_lr.get("period_end_date") or _lr.get("date") or ""))
+                            if not _lp or (_lr.get("revenue") is None and _lr.get("net_profit") is None):
+                                continue
+                            _l_cls = classify_statement_type(str(_lr.get("statement_type") or _lr.get("period") or ""), period_end_date=_lp)
+                            if _l_cls == "ANNUAL" and not is_bfsi and _lr.get("total_debt") is None and _lr.get("total_equity") is None:
+                                continue
+                            _l_bas = "STANDALONE" if "STANDALONE" in str(_lr.get("basis") or "").upper() else "CONSOLIDATED"
+                            _existing_valid_keys.add((_lp, _l_bas, _l_cls))
+                        try:
+                            nse_records = nse_prov.fetch_raw_financials(sym_u, min_period_end_date=min_cutoff, skip_keys=_existing_valid_keys or None)
+                        except TypeError:
+                            nse_records = nse_prov.fetch_raw_financials(sym_u, min_period_end_date=min_cutoff)
                         if nse_records:
                             nse_fetch_count = len(nse_records)
                             logger.info(f"📥 [filling scanner] {sym_u}: Tier-1 NSE XBRL returned {nse_fetch_count} statements.")
