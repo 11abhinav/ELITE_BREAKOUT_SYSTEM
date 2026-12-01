@@ -535,6 +535,24 @@ def onboard_qualifying_candidates(max_candidates: int = None, newly_added_master
             )
         if not candidates:
             logger.info("✅ [UNIVERSE ONBOARDING] No new qualifying candidates left to onboard.")
+
+        # Self-heal: if any approved_universe symbols are missing from canonical_pit_rebuilt.parquet
+        # (e.g. after a blocked publish), rebuild them into the snapshot now.
+        try:
+            from scripts.financial_filing_watcher import FinancialFilingWatcher, SNAPSHOT_PATH
+            if os.path.exists(SNAPSHOT_PATH):
+                snap_syms = set(pd.read_parquet(SNAPSHOT_PATH, columns=["symbol"])["symbol"].astype(str).str.strip().str.upper())
+                missing_snap = sorted(registry.clean_symbols - snap_syms)
+                if missing_snap:
+                    logger.info(f"🔄 [UNIVERSE ONBOARDING] Syncing {len(missing_snap)} approved symbols missing from canonical snapshot: {missing_snap[:25]}")
+                    w_heal = FinancialFilingWatcher()
+                    w_heal.registry = registry
+                    w_heal.approved_symbols = sorted(list(registry.approved_symbols))
+                    w_heal.invalidate_and_rebuild_snapshot(symbol=missing_snap)
+        except Exception as _sh_err:
+            logger.debug(f"Onboarding snapshot self-heal notice: {_sh_err}")
+
+        if not candidates:
             return summary
 
         try:
