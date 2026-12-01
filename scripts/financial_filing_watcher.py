@@ -1063,9 +1063,9 @@ class FinancialFilingWatcher:
             logger.debug(f"[filling scanner] Could not pre-load snapshot lookup: {_snap_err}")
 
         # ── FAST MARKET-WIDE FILINGS PRE-SWEEP (1-2s for whole market) ──
-        # Always run 45-day entire market sweep in 1 single request (~2-5s) so every symbol (broad or targeted)
-        # gets instant access to in-memory corporate announcements and SEBI Reg 33 PDF links.
-        is_targeted_poll = False
+        # Skip the 45-day full-market sweep on targeted runs so admin/user targeted polls
+        # start scanning the requested symbols immediately instead of blocking on market-wide HTTP timeouts.
+        is_targeted_poll = bool(targeted_symbols_set)
         market_sweep_filings: Dict[str, List[Dict[str, Any]]] = {}
         market_sweep_ok = False
         if not is_targeted_poll:
