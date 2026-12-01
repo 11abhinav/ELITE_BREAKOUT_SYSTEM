@@ -162,15 +162,22 @@ def _run_never_downgrade_gate(
     if new_cert < old_cert:
         reasons.append(f"CERTIFIED provenance: {old_cert} -> {new_cert}")
 
-    # 17. Valid PIT freshness (stale must not increase)
+    # Compare stale/gap regressions on existing symbols so newly onboarded stocks don't falsely fail never-downgrade
+    if "symbol" in df_old.columns and "symbol" in df_new.columns and len(df_new) > len(df_old):
+        old_syms = set(df_old["symbol"].astype(str).str.strip().str.upper())
+        df_new_for_regression = df_new[df_new["symbol"].astype(str).str.strip().str.upper().isin(old_syms)]
+    else:
+        df_new_for_regression = df_new
+
+    # 17. Valid PIT freshness (stale must not increase on existing symbols)
     old_stale = _value_count(df_old, "pit_freshness_status", "DATA_STALE")
-    new_stale = _value_count(df_new, "pit_freshness_status", "DATA_STALE")
+    new_stale = _value_count(df_new_for_regression, "pit_freshness_status", "DATA_STALE")
     if new_stale > old_stale:
         reasons.append(f"Stale records increased: {old_stale} -> {new_stale}")
 
-    # 18. Filing gaps must not increase
+    # 18. Filing gaps must not increase on existing symbols
     old_gaps = _notna_count(df_old, "filing_gap_detected") and int(df_old["filing_gap_detected"].sum()) if "filing_gap_detected" in df_old.columns else 0
-    new_gaps = _notna_count(df_new, "filing_gap_detected") and int(df_new["filing_gap_detected"].sum()) if "filing_gap_detected" in df_new.columns else 0
+    new_gaps = _notna_count(df_new_for_regression, "filing_gap_detected") and int(df_new_for_regression["filing_gap_detected"].sum()) if "filing_gap_detected" in df_new_for_regression.columns else 0
     if new_gaps > old_gaps:
         reasons.append(f"Filing gaps increased: {old_gaps} -> {new_gaps}")
 
