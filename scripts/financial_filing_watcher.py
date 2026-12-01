@@ -991,6 +991,7 @@ class FinancialFilingWatcher:
         run_ctx: Optional[Any] = None,
         force_backfill: bool = False,
         rebuild_on_batch: bool = True,
+        on_batch_synced: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         """
         Actively polls exchange sources (NSE XBRL API, BSE Corporate API, and FundamentalSourceRouter)
@@ -2539,6 +2540,11 @@ class FinancialFilingWatcher:
                             f"Pending: {pending_c} (ETA: {eta_str}) | Newly Ingested Batch: {len(to_sync_syms_batch)} | "
                             f"Actually Fetched Total: {actually_fetched_c} | DB heartbeat refreshed."
                         )
+                        if callable(on_batch_synced):
+                            try:
+                                on_batch_synced(list(to_sync_syms_batch))
+                            except Exception as _cb_err:
+                                logger.warning(f"[filling scanner] on_batch_synced callback notice: {_cb_err}")
 
                 # Lightweight progress update to DB
                 if should_update_progress:

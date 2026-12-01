@@ -611,58 +611,117 @@ def onboard_qualifying_candidates(max_candidates: int = None, newly_added_master
             logger.info(f"🚫 [UNIVERSE ONBOARDING] Gate 2 (Split Spike >85%) QUARANTINED ({len(summary['quarantined'])}): {summary['quarantined'][:25]}")
         logger.info(f"✅ [UNIVERSE ONBOARDING] Gate 2 (Upstox 1D >=20d & Clean) PASSED ({len(filing_candidates)}): {filing_candidates[:25]}")
 
-        # Gate 3: Concurrent batch exchange filing hydration (NSE/BSE) for all candle-validated candidates
-        if filing_candidates and watcher is not None:
-            missing_pit_syms = [
-                s for s in filing_candidates
-                if not os.path.exists(os.path.join("data", "pit_raw_filings", f"{s}.json"))
-            ]
-            if missing_pit_syms:
-                logger.info(f"🌐 [UNIVERSE ONBOARDING] Gate 3: Polling NSE/BSE exchange filings for {len(missing_pit_syms)} candidates: {missing_pit_syms[:25]}")
-                try:
-                    watcher.poll_exchange_filings(target_symbols=missing_pit_syms, max_workers=6, rebuild_on_batch=False)
-                except Exception as _we:
-                    logger.debug(f"Onboarding batch filing poll warning: {_we}")
+        # Persist Gate 1/2 statuses (DATA_INSUFFICIENT / PENDING_HISTORY / QUARANTINED) immediately
+        if db_entries:
+            upsert_approved_universe_entries(db_entries)
+            db_entries.clear()
+        if summary["quarantined"]:
+            _atomic_update_universe_json(QUARANTINE_JSON, set(summary["quarantined"]))
 
+        promoted_set = set()
+
+        def _has_valid_pit_raw(sym_u: str) -> bool:
+            pit_file = os.path.join("data", "pit_raw_filings", f"{sym_u}.json")
+            if not os.path.exists(pit_file):
+                return False
+            try:
+                with open(pit_file, "r", encoding="utf-8") as pf:
+                    pdata = json.load(pf)
+                if isinstance(pdata, list):
+                    return any(isinstance(r, dict) and (r.get("period_end_date") or r.get("statement_type")) for r in pdata)
+                if isinstance(pdata, dict):
+                    return bool(pdata.get("quarterly") or pdata.get("annual") or pdata.get("records"))
+                return False
+            except Exception:
+                return False
+
+        def _promote_approved_batch(batch_syms: list) -> None:
+            newly_ok = []
+            batch_db = []
+            for s in batch_syms:
+                su = str(s or "").strip().upper()
+                if not su or su in promoted_set:
+                    continue
+                if _has_valid_pit_raw(su):
+                    promoted_set.add(su)
+                    newly_ok.append(su)
+                    summary["approved"].append(su)
+                    batch_db.append({
+                        "symbol": su,
+                        "exchange": qualifying_map.get(su, "NSE"),
+                        "status": "APPROVED",
+                        "reason": "Passed TradingView + Upstox + PIT Filing gates",
+                    })
+            if not newly_ok:
+                return
+            upsert_approved_universe_entries(batch_db)
+            _atomic_update_universe_json(CLEAN_UNIVERSE_JSON, set(newly_ok))
+            if watcher is not None:
+                try:
+                    watcher.registry = ApprovedUniverseRegistry()
+                    watcher.approved_symbols = sorted(list(watcher.registry.approved_symbols))
+                    watcher.invalidate_and_rebuild_snapshot(symbol=newly_ok)
+                except Exception as _sre:
+                    logger.warning(f"⚠️ Onboarding incremental snapshot rebuild notice: {_sre}")
+            if len(newly_ok) < 15:
+                try:
+                    try:
+                        from app.database import upload_pit_raw_bundle_to_db
+                    except ImportError:
+                        from database import upload_pit_raw_bundle_to_db
+                    upload_pit_raw_bundle_to_db()
+                except Exception:
+                    pass
+            logger.info(f"⚡ [UNIVERSE ONBOARDING REAL-TIME SYNC] Promoted +{len(newly_ok)} stocks into Stock Data Health & Scanners: {newly_ok[:25]}")
+
+        # Gate 3a: Promote any candle-validated candidates that ALREADY have local PIT filings immediately
+        ready_pit_syms = [s for s in filing_candidates if _has_valid_pit_raw(s)]
+        if ready_pit_syms:
+            _promote_approved_batch(ready_pit_syms)
+
+        # Gate 3b: Concurrent batch exchange filing hydration; sync every 15+ stocks (or once at end if fewer)
+        ONBOARD_SYNC_CUTOFF = 15
+        pending_promote_buf = []
+
+        def _on_batch_with_cutoff(batch_syms: list) -> None:
+            for s in batch_syms:
+                su = str(s or "").strip().upper()
+                if su and su not in promoted_set and su not in pending_promote_buf and _has_valid_pit_raw(su):
+                    pending_promote_buf.append(su)
+            if len(pending_promote_buf) >= ONBOARD_SYNC_CUTOFF:
+                to_flush = list(pending_promote_buf)
+                pending_promote_buf.clear()
+                _promote_approved_batch(to_flush)
+
+        missing_pit_syms = [s for s in filing_candidates if s not in promoted_set]
+        if missing_pit_syms and watcher is not None:
+            logger.info(f"🌐 [UNIVERSE ONBOARDING] Gate 3: Polling NSE/BSE exchange filings for {len(missing_pit_syms)} candidates (sync cutoff={ONBOARD_SYNC_CUTOFF}): {missing_pit_syms[:25]}")
+            try:
+                watcher.poll_exchange_filings(
+                    target_symbols=missing_pit_syms,
+                    max_workers=6,
+                    rebuild_on_batch=False,
+                    on_batch_synced=_on_batch_with_cutoff,
+                )
+            except Exception as _we:
+                logger.debug(f"Onboarding batch filing poll warning: {_we}")
+
+        # Flush any buffered + tail-end symbols once at the end (handles runs < ONBOARD_SYNC_CUTOFF cleanly)
+        _promote_approved_batch(pending_promote_buf + missing_pit_syms)
         no_filing_syms = []
         for sym in filing_candidates:
-            ex = qualifying_map.get(sym, "NSE")
-            pit_ok = False
-            pit_file = os.path.join("data", "pit_raw_filings", f"{sym}.json")
-            if os.path.exists(pit_file):
-                try:
-                    with open(pit_file, "r", encoding="utf-8") as pf:
-                        pdata = json.load(pf)
-                    if pdata.get("quarterly") or pdata.get("annual"):
-                        pit_ok = True
-                except Exception:
-                    pit_ok = False
-
-            if not pit_ok:
-                no_filing_syms.append(sym)
-                summary["data_insufficient"].append(sym)
-                db_entries.append({"symbol": sym, "exchange": ex, "status": "DATA_INSUFFICIENT", "reason": "Exchange filings not yet available"})
+            if sym in promoted_set:
                 continue
-
-            summary["approved"].append(sym)
-            db_entries.append({"symbol": sym, "exchange": ex, "status": "APPROVED", "reason": "Passed TradingView + Upstox + PIT Filing gates"})
+            ex = qualifying_map.get(sym, "NSE")
+            no_filing_syms.append(sym)
+            summary["data_insufficient"].append(sym)
+            db_entries.append({"symbol": sym, "exchange": ex, "status": "DATA_INSUFFICIENT", "reason": "Exchange filings not yet available"})
 
         if no_filing_syms:
             logger.info(f"⚠️ [UNIVERSE ONBOARDING] Gate 3 (No Exchange Filings Yet) DATA_INSUFFICIENT ({len(no_filing_syms)}): {no_filing_syms[:25]}")
 
         if db_entries:
             upsert_approved_universe_entries(db_entries)
-        if summary["approved"]:
-            _atomic_update_universe_json(CLEAN_UNIVERSE_JSON, set(summary["approved"]))
-            if watcher is not None:
-                try:
-                    watcher.registry = ApprovedUniverseRegistry()
-                    watcher.approved_symbols = sorted(list(watcher.registry.approved_symbols))
-                    watcher.invalidate_and_rebuild_snapshot(symbol=summary["approved"])
-                except Exception as _sre:
-                    logger.warning(f"⚠️ Onboarding canonical snapshot rebuild notice: {_sre}")
-        if summary["quarantined"]:
-            _atomic_update_universe_json(QUARANTINE_JSON, set(summary["quarantined"]))
 
         logger.info(
             f"🚀 [UNIVERSE ONBOARDING COMPLETE] Checked={summary['checked']} | "
