@@ -5901,16 +5901,27 @@ function changeAdminPage(type, delta) {
     let ALL_TRADES = [], activeKpi = null;
     let currentTradePage = 1;
     let tradesPerPage = 100;
+    try {
+      const savedTp = parseInt(localStorage.getItem('adminTradePage') || '', 10);
+      if (!Number.isNaN(savedTp) && savedTp >= 1) currentTradePage = savedTp;
+      const savedTpp = parseInt(localStorage.getItem('adminTradesPerPage') || '', 10);
+      if (!Number.isNaN(savedTpp) && savedTpp > 0) tradesPerPage = savedTpp;
+    } catch (e) {}
     
     function changeTradePage(dir) {
       currentTradePage += dir;
       if (currentTradePage < 1) currentTradePage = 1;
+      try { localStorage.setItem('adminTradePage', String(currentTradePage)); } catch (e) {}
       renderTradeTable();
     }
 
     function setTradesPerPage(val) {
       tradesPerPage = parseInt(val, 10) || 100;
       currentTradePage = 1;
+      try {
+        localStorage.setItem('adminTradesPerPage', String(tradesPerPage));
+        localStorage.setItem('adminTradePage', '1');
+      } catch (e) {}
       renderTradeTable();
     }
 
@@ -16186,7 +16197,7 @@ async function fetchStockDataHealth(force = false) {
     refreshBtn.innerHTML = '🔄 Refreshing...';
   }
 
-  // Safety net timer: Un-stick button after 20s under any circumstance
+  // Safety net timer: Un-stick button after 65s under any circumstance
   const safetyTimeout = setTimeout(() => {
     SDH_IS_FETCHING = false;
     if (refreshBtn) {
@@ -16194,12 +16205,12 @@ async function fetchStockDataHealth(force = false) {
       refreshBtn.disabled = false;
       refreshBtn.innerHTML = '🔄 Refresh Audit';
     }
-  }, 20000);
+  }, 65000);
 
   try {
     const forceParam = force ? '&force=1' : '';
     const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const abortTimer = abortCtrl ? setTimeout(() => abortCtrl.abort(), 15000) : null;
+    const abortTimer = abortCtrl ? setTimeout(() => abortCtrl.abort(), 60000) : null;
     const fetchOpts = {
       cache: 'no-store',
       headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate', 'Pragma': 'no-cache' },
@@ -16283,7 +16294,8 @@ async function fetchStockDataHealth(force = false) {
       syncBadge.innerHTML = `<span style="color:#f59e0b;">⚠️ Reconnecting (${err.message})...</span>`;
     }
     if (tbody && (!SDH_STALE_STOCKS.length && !SDH_FRESH_STOCKS.length)) {
-      tbody.innerHTML = `<tr><td colspan="24" style="text-align:center; padding:30px; color:#ef4444;">⚠️ ${err.message || 'Network or server error loading stock data health.'}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="24" style="text-align:center; padding:30px; color:#f59e0b;">⏳ Server computing stock health audit... retrying automatically (${err.message || 'timeout'})</td></tr>`;
+      setTimeout(() => fetchStockDataHealth(false), 3000);
     }
   } finally {
     clearTimeout(safetyTimeout);
@@ -19261,6 +19273,10 @@ window._currentUniverseTier = 'ELITE';
 window._currentUniverseData = [];
 window._universeFilteredData = [];
 window._universeCurrentPage = 1;
+try {
+  const savedUp = parseInt(localStorage.getItem('universeCurrentPage') || '', 10);
+  if (!Number.isNaN(savedUp) && savedUp >= 1) window._universeCurrentPage = savedUp;
+} catch (e) {}
 window._universePageSize = 50;
 
 function changeUniversePage(delta) {
@@ -19269,6 +19285,7 @@ function changeUniversePage(delta) {
   const newPage = window._universeCurrentPage + delta;
   if (newPage >= 1 && newPage <= maxPage) {
     window._universeCurrentPage = newPage;
+    try { localStorage.setItem('universeCurrentPage', String(newPage)); } catch (e) {}
     renderUniverseTablePage();
   }
 }

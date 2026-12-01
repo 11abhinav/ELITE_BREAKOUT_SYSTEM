@@ -3301,6 +3301,11 @@ def _invalidate_all_stock_data_health_caches():
         clear_unified_stock_data_health_cache()
     except Exception:
         pass
+    try:
+        if not _is_boot_sync_in_progress():
+            threading.Thread(target=_background_refresh_stock_data_health, daemon=True, name="SDHCacheWarm").start()
+    except Exception:
+        pass
 
 
 def invalidate_corp_filings_cache():

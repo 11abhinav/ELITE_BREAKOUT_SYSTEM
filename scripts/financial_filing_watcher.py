@@ -1295,7 +1295,7 @@ class FinancialFilingWatcher:
                     not force_backfill
                     and not has_corrupt_or_empty_raw
                     and has_latest_concluded_quarter
-                    and (not snap_gap_flag or already_bootstrapped or local_annual_count >= 5)
+                    and (local_annual_count >= 3 or (not targeted_symbols_set and (not snap_gap_flag or already_bootstrapped)))
                 ):
                     with self._state_lock:
                         from zoneinfo import ZoneInfo
@@ -3421,25 +3421,23 @@ class FinancialFilingWatcher:
             except Exception as poll_err:
                 logger.warning(f"[filling scanner] Active exchange polling encountered non-fatal error: {poll_err}")
 
-            # [RULE 67 CHANGE-RATIONALE: Execute fundamental data recovery sweep exclusively in FILING_WATCHER background cycle to isolate network filing downloads from live scanners and prevent global lock stalls.]
-            # 2c. Execute fundamental data recovery sweep for incomplete symbols (handled exclusively by FILING_WATCHER)
-            # CRITICAL GOVERNANCE INVARIANT: Only run the global fundamental pre-recovery sweep on FULL scheduled / un-targeted runs.
-            # Targeted single-stock / on-demand triggers MUST NOT scan or backfill unrelated stocks!
+            # 2c. Execute fundamental data recovery sweep for incomplete symbols (full OR targeted)
             is_targeted_run = bool(symbol or (stale_only and max_symbols and max_symbols < 50))
-            if not is_targeted_run:
+            try:
                 try:
-                    try:
-                        from app.fundamental_pre_recovery import FundamentalPreRecoveryEngine
-                    except ImportError:
-                        from fundamental_pre_recovery import FundamentalPreRecoveryEngine
-                    logger.info("🔄 [filling scanner] Starting fundamental data recovery sweep for incomplete symbols...")
-                    pre_recovery_engine = FundamentalPreRecoveryEngine(scanner_name="FILING_WATCHER")
-                    pre_recovery_engine.execute_pre_scan_sweep()
-                    logger.info("✅ [filling scanner] Fundamental data recovery sweep complete.")
-                except Exception as pre_rec_err:
-                    logger.warning(f"[filling scanner] Fundamental recovery sweep notice: {pre_rec_err}")
-            else:
-                logger.info(f"🎯 [filling scanner] Targeted run ({len(target_symbols)} symbols: {target_symbols[:5]}). Skipping global pre-recovery sweep for unrelated stocks.")
+                    from app.fundamental_pre_recovery import FundamentalPreRecoveryEngine
+                except ImportError:
+                    from fundamental_pre_recovery import FundamentalPreRecoveryEngine
+                sweep_targets = target_symbols if is_targeted_run else None
+                logger.info(
+                    f"🔄 [filling scanner] Starting fundamental data recovery sweep "
+                    f"(targeted={is_targeted_run}, count={len(sweep_targets) if sweep_targets else 'ALL'})..."
+                )
+                pre_recovery_engine = FundamentalPreRecoveryEngine(scanner_name="FILING_WATCHER")
+                pre_recovery_engine.execute_pre_scan_sweep(target_symbols=sweep_targets)
+                logger.info("✅ [filling scanner] Fundamental data recovery sweep complete.")
+            except Exception as pre_rec_err:
+                logger.warning(f"[filling scanner] Fundamental recovery sweep notice: {pre_rec_err}")
 
             # 3. Detect pending symbols or missing snapshot
             pending_symbols = [

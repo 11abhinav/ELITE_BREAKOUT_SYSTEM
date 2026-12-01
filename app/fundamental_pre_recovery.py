@@ -448,7 +448,7 @@ class FundamentalPreRecoveryEngine:
     # Main sweep
     # ------------------------------------------------------------------
 
-    def execute_pre_scan_sweep(self) -> None:
+    def execute_pre_scan_sweep(self, target_symbols: Optional[List[str]] = None) -> None:
         """
         Orchestrator for the Pre-Recovery Backfill sweep.
         Called EXACTLY ONCE per scanner run at orchestration level.
@@ -478,6 +478,13 @@ class FundamentalPreRecoveryEngine:
                 logger.error(f"❌ [SCANNER: {self.scanner_name}] [FETCH_DATA] [PRE_RECOVERY] Failed to load PIT parquet: {e}")
                 return
 
+        if target_symbols and df is not None and "symbol" in df.columns:
+            t_set = {str(s).strip().upper() for s in target_symbols if s}
+            if t_set:
+                df = df[df["symbol"].astype(str).str.strip().str.upper().isin(t_set)].copy()
+                if df.empty:
+                    return
+
         total_universe = len(df)
         schema_audit = self.validate_pre_recovery_cache_schema(df)
         if not schema_audit["is_valid"] and total_universe > 50:
@@ -486,7 +493,6 @@ class FundamentalPreRecoveryEngine:
             )
 
         incomplete_symbols, field_map = self.identify_incomplete_symbols(df)
-        total_universe = len(df)
 
         try:
             try:
