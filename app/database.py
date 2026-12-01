@@ -11870,11 +11870,12 @@ def _is_symbol_restored_or_exempt(sym: str, snap_item: Optional[Dict[str, Any]],
     is_pit_valid = bool(_snap) and (str(_snap.get("pit_freshness_status") or "").upper() in ("VALID", "FRESH"))
     no_filing_gap = bool(_snap) and not bool(_snap.get("filing_gap_detected", False))
 
-    listing_age = float(_snap.get("listing_age_years") or 99.0) if _snap else 99.0
+    listing_age = _safe_listing_age(_snap) if _snap else 99.0
     has_sales = bool(_snap) and (_is_num_valid(_snap.get("sales_cagr_5y")) or (listing_age < 5.0))
-    is_base_loss = bool(_snap) and ((_snap.get("pat_base_year_loss") is True) or (_snap.get("pat_cagr_5y") == -999.0))
-    has_pat = bool(_snap) and (_is_num_valid(_snap.get("pat_cagr_5y")) or is_base_loss or (listing_age < 5.0))
-    is_bfsi = bool(_snap) and bool(_snap.get("is_bfsi", False))
+    _raw_pat_c = _snap.get("pat_cagr_5y") if _snap else None
+    is_base_loss = bool(_snap) and ((_snap.get("pat_base_year_loss") is True) or (_raw_pat_c is not None and not pd.isna(_raw_pat_c) and float(_raw_pat_c) == -999.0))
+    has_pat = bool(_snap) and (_is_num_valid(_raw_pat_c) or is_base_loss or (listing_age < 5.0))
+    is_bfsi = bool(_snap) and _safe_is_bfsi(_snap)
     has_de_or_bfsi = has_de or is_bfsi
     has_cmp = bool(_snap) and (_is_num_valid(_snap.get("cmp")) or True) # CMP is a live quote resolved at scan runtime
 

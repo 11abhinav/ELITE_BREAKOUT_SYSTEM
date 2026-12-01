@@ -1209,9 +1209,12 @@ class FinancialFilingWatcher:
                 snap_annual = str(snap_row.get("latest_annual_period") or "")[:10] if snap_row is not None else ""
                 freshness = str(snap_row.get("pit_freshness_status") or "FRESH") if snap_row is not None else "MISSING"
                 prov_status = str(snap_row.get("provenance_status") or "") if snap_row is not None else "MISSING"
-                is_bfsi = bool(snap_row.get("is_bfsi", False)) if snap_row is not None else False
-                is_struct_ineligible = bool(snap_row.get("is_structural_ineligible", False)) if snap_row is not None else False
-                snap_gap_flag = bool(snap_row.get("filing_gap_detected", False)) if snap_row is not None else False
+                _raw_bfsi = snap_row.get("is_bfsi") if snap_row is not None else None
+                is_bfsi = bool(_raw_bfsi) if (_raw_bfsi is not None and not pd.isna(_raw_bfsi)) else False
+                _raw_inelig = snap_row.get("is_structural_ineligible") if snap_row is not None else None
+                is_struct_ineligible = bool(_raw_inelig) if (_raw_inelig is not None and not pd.isna(_raw_inelig)) else False
+                _raw_gap = snap_row.get("filing_gap_detected") if snap_row is not None else None
+                snap_gap_flag = bool(_raw_gap) if (_raw_gap is not None and not pd.isna(_raw_gap)) else False
 
                 # ── HIGH-WATER MARK & BOOTSTRAP INGESTION GATE ──
                 # Check local raw filing coverage in data/pit_raw_filings/<symbol>.json

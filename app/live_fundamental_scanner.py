@@ -5386,11 +5386,15 @@ class QualityCompounderValueV2Scanner:
                 quality_data_missing = False
                 quality_reject_count += 1
             else:
-                listing_age_val = float(row.get("listing_age_years") or 99.0) if row.get("listing_age_years") is not None else 99.0
-                ann_count_val = float(row.get("annual_filing_count") or 99.0) if row.get("annual_filing_count") is not None else 99.0
+                _raw_age = row.get("listing_age_years")
+                listing_age_val = 99.0 if (_raw_age is None or pd.isna(_raw_age)) else float(_raw_age)
+                _raw_ann = row.get("annual_filing_count")
+                ann_count_val = 99.0 if (_raw_ann is None or pd.isna(_raw_ann)) else float(_raw_ann)
                 is_young_5y = (listing_age_val < 5.0) or (ann_count_val < 6.0)
                 is_young_3y = (listing_age_val < 3.0) or (ann_count_val < 4.0)
-                is_bfsi_flag = bool(row.get("is_bfsi", False)) or (sym in self.KNOWN_FINANCIAL_SYMBOLS)
+                _raw_bfsi = row.get("is_bfsi")
+                _row_bfsi = bool(_raw_bfsi) if (_raw_bfsi is not None and not pd.isna(_raw_bfsi)) else False
+                is_bfsi_flag = _row_bfsi or (sym in self.KNOWN_FINANCIAL_SYMBOLS)
 
                 quality_data_missing = (
                     ((roce_5y is None or pd.isna(roce_5y)) and not is_bfsi_flag) or
