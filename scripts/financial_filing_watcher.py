@@ -363,8 +363,8 @@ class FinancialFilingWatcher:
                 logger.warning(f"Failed to load filing watcher state: {e}. Starting fresh.")
         return {}
 
-    def _save_state(self) -> None:
-        """Persists watcher state atomically to disk and backs up to DB."""
+    def _save_state(self, force_db: bool = False) -> None:
+        """Persists watcher state atomically to disk and backs up to DB (throttled unless force_db=True)."""
         with self._state_lock:
             os.makedirs(self.state_file.parent, exist_ok=True)
             # Create a shallow/item copy of state while under lock to prevent RuntimeError: dictionary changed size during iteration
@@ -387,8 +387,12 @@ class FinancialFilingWatcher:
                         pass
                 raise
 
-        # Atomically backup state to PostgreSQL parquet_cache so it survives container redeployments
-        if self.state_file == STATE_FILE and len(self.state) > 0:
+        # Atomically backup state to PostgreSQL parquet_cache (throttled to >=30s unless force_db=True)
+        now_ts = time.time()
+        last_db_ts = getattr(self, "_last_state_db_save_ts", 0.0)
+        if not force_db and (now_ts - last_db_ts) < 30.0:
+            return
+        if self.state_file == STATE_FILE and len(state_snapshot) > 0:
             try:
                 try:
                     from app.database import get_connection, _DB_WRITE_LOCK, init_db, IST
@@ -397,7 +401,7 @@ class FinancialFilingWatcher:
                 init_db()
                 import psycopg2
                 today_str = datetime.now(IST).strftime("%Y-%m-%d")
-                state_bytes = json.dumps(self.state).encode("utf-8")
+                state_bytes = json.dumps(state_snapshot).encode("utf-8")
                 with _DB_WRITE_LOCK:
                     with get_connection() as conn:
                         with conn.cursor() as cur:
@@ -408,6 +412,7 @@ class FinancialFilingWatcher:
                             """, ("filing_watcher_state", today_str, psycopg2.Binary(state_bytes)))
                             cur.execute("DELETE FROM parquet_cache WHERE name = 'filing_watcher_state' AND date < %s", (today_str,))
                         conn.commit()
+                self._last_state_db_save_ts = time.time()
             except Exception as _db_s_err:
                 logger.debug(f"[WATCHER] State DB backup notice: {_db_s_err}")
 
@@ -435,6 +440,7 @@ class FinancialFilingWatcher:
         incoming_filing: Dict[str, Any],
         raw_payload: bytes,
         run_id: Optional[str] = None,
+        defer_state_save: bool = False,
     ) -> FilingEvent:
         """
         Detects whether an incoming filing is NEW, AMENDED, RESTATED, or UNCHANGED
@@ -642,7 +648,8 @@ class FinancialFilingWatcher:
                     if not prev_latest or not _normalize_iso_date(prev_latest) or norm_p_end > prev_latest:
                         self.state[sym]["latest_filing_date"] = norm_p_end
                 self.state[sym]["snapshot_status"] = SnapshotFreshnessStatus.UPDATE_PENDING.value
-                self._save_state()
+                if not defer_state_save:
+                    self._save_state()
                 self._log_event(event)
 
             # Only persist discovery report for the latest filing discovered for this stock
@@ -2333,7 +2340,7 @@ class FinancialFilingWatcher:
                         "facts": item,
                     }
 
-                    event = self.detect_filing_changes(sym_u, meta_incoming, raw_bytes, run_id=run_ctx.run_id if run_ctx else None)
+                    event = self.detect_filing_changes(sym_u, meta_incoming, raw_bytes, run_id=run_ctx.run_id if run_ctx else None, defer_state_save=True)
                     if event.event_type != FilingEventType.NO_CHANGE:
                         sym_new_events += 1
                         with self._state_lock:
@@ -2358,8 +2365,7 @@ class FinancialFilingWatcher:
 
                 # 1. Remove per-symbol serialized rebuild; rebuild happens once per batch at completion / threshold.
                 if sym_new_events > 0:
-                    with self._state_lock:
-                        self._save_state()
+                    self._save_state()
                     with events_lock:
                         pending_rebuild_syms.add(sym_u)
                         actually_fetched_syms.add(sym_u)
@@ -2651,7 +2657,7 @@ class FinancialFilingWatcher:
                     break
 
         # Atomically persist updated watcher state (including bootstrap_completed markers)
-        self._save_state()
+        self._save_state(force_db=True)
 
         total_elapsed = time.time() - start_poll_time
         actually_fetched_final = len(actually_fetched_syms)
