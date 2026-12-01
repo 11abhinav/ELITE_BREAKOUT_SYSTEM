@@ -17256,7 +17256,7 @@ def _db_norm_date(val: Any) -> Optional[str]:
     return None
 
 
-def upsert_corporate_filing_finding(filing: Dict[str, Any]) -> bool:
+def upsert_corporate_filing_finding(filing: Dict[str, Any], defer_restore: bool = False) -> bool:
     """
     Inserts or updates a corporate filing finding in PostgreSQL (corporate_filings_log)
     and synchronizes with local JSONL cache (data/corporate_filings_log.jsonl).
@@ -17445,17 +17445,18 @@ def upsert_corporate_filing_finding(filing: Dict[str, Any]) -> bool:
     except Exception as io_err:
         logger.debug(f"[CORPORATE_FILINGS] Local cache write warning: {io_err}")
 
-    # 4. Check if stock was previously marked stale/cool-off and restore it (force=True on verified exchange filing)
-    try:
-        check_and_restore_stale_stock(
-            symbol=sym,
-            source="CORPORATE_FILING_WATCHER",
-            period_end=period_end,
-            notify_admin=True,
-            force=True
-        )
-    except Exception as restore_err:
-        logger.debug(f"[CORPORATE_FILINGS] check_and_restore_stale_stock note for {sym}: {restore_err}")
+    # 4. Check if stock was previously marked stale/cool-off and restore it (skipped when batched via defer_restore=True)
+    if not defer_restore:
+        try:
+            check_and_restore_stale_stock(
+                symbol=sym,
+                source="CORPORATE_FILING_WATCHER",
+                period_end=period_end,
+                notify_admin=True,
+                force=True
+            )
+        except Exception as restore_err:
+            logger.debug(f"[CORPORATE_FILINGS] check_and_restore_stale_stock note for {sym}: {restore_err}")
 
     # 5. Push verified financial metrics into Layer B Validated Disk Overlay & clear dashboard cache
     try:
@@ -18761,7 +18762,6 @@ def get_sweep_progress(sweep_id: str) -> Dict[str, Any]:
         "no_filings": stats.get("NO_FILINGS", 0),
         "quarantined": stats.get("QUARANTINED", 0),
     }
-
 
 
 

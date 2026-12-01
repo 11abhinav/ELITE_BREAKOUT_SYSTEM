@@ -702,7 +702,7 @@ class FinancialFilingWatcher:
 
                     # Mark FORENSIC_PENDING for new/unseen filings so Earnings Forensic Worker can analyze it
                     initial_status = "FORENSIC_PENDING" if event_type.value in ("NEW_FILING", "UNSEEN_PERIOD", "AMENDED_FILING") else "SNAPSHOT_UPDATED"
-                    upsert_corporate_filing_finding({
+                    finding_payload = {
                         "filing_date": true_filing_date,
                         "discovered_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(),
                         "symbol": sym,
@@ -729,7 +729,11 @@ class FinancialFilingWatcher:
                         "run_id": run_id,
                         "raw_facts": facts,
                         "affected_metrics": affected_metrics,
-                    })
+                    }
+                    try:
+                        upsert_corporate_filing_finding(finding_payload, defer_restore=defer_state_save)
+                    except TypeError:
+                        upsert_corporate_filing_finding(finding_payload)
                 except Exception as _log_err:
                     logger.debug(f"[filling scanner] Failed to log corporate filing event: {_log_err}")
 
