@@ -11503,6 +11503,62 @@ def _classify_reason_category(reason: str, failures: Any = None) -> str:
     return "OTHER"
 
 
+def _is_missing_metric_val(v: Any) -> bool:
+    """Return True if a snapshot metric value is None, NaN, or a missing-value sentinel."""
+    if v is None or pd.isna(v):
+        return True
+    try:
+        fv = float(v)
+        return fv <= -900.0 or fv == 9999.0
+    except Exception:
+        return True
+
+
+def _safe_listing_age(row: Dict[str, Any], default: float = 99.0) -> float:
+    raw = row.get("listing_age_years")
+    if raw is None or pd.isna(raw):
+        return default
+    try:
+        return float(raw)
+    except Exception:
+        return default
+
+
+def _safe_is_bfsi(row: Dict[str, Any]) -> bool:
+    raw = row.get("is_bfsi")
+    if raw is None or pd.isna(raw):
+        return False
+    return bool(raw)
+
+
+def _find_missing_fundamental_fields(row: Optional[Dict[str, Any]], friendly: bool = False) -> List[str]:
+    """Identify required fundamental metrics missing (None or NaN) on a snapshot row."""
+    if not row:
+        return []
+    missing: List[str] = []
+    is_bfsi = _safe_is_bfsi(row)
+    listing_age = _safe_listing_age(row)
+
+    if _is_missing_metric_val(row.get("roce_5y_avg")) and _is_missing_metric_val(row.get("roce")):
+        missing.append("ROCE (Return on Capital)" if friendly else "ROCE")
+    if listing_age >= 5.0:
+        if _is_missing_metric_val(row.get("sales_cagr_5y")):
+            missing.append("5-Year Sales Growth" if friendly else "sales_cagr_5y")
+        raw_pat_cagr = row.get("pat_cagr_5y")
+        is_base_loss = (row.get("pat_base_year_loss") is True) or (
+            raw_pat_cagr is not None and not pd.isna(raw_pat_cagr) and float(raw_pat_cagr) == -999.0
+        )
+        if _is_missing_metric_val(raw_pat_cagr) and not is_base_loss:
+            missing.append("5-Year Profit Growth" if friendly else "pat_cagr_5y")
+    if not is_bfsi and _is_missing_metric_val(row.get("debt_to_equity")):
+        missing.append("Debt-to-Equity Ratio" if friendly else "debt_to_equity")
+    if _is_missing_metric_val(row.get("current_pe")) and _is_missing_metric_val(row.get("current_ev_ebitda")):
+        missing.append("P/E or EV/EBITDA Valuation" if friendly else "valuation (PE/EV-EBITDA)")
+    if _is_missing_metric_val(row.get("cmp")):
+        missing.append("Live Market Price (CMP)" if friendly else "CMP")
+    return missing
+
+
 def _format_missing_data(
     reason: str,
     failures: Any,
@@ -11529,8 +11585,9 @@ def _format_missing_data(
         return "Base-year net loss: 5-year profit growth cannot be calculated from a negative starting year."
 
     # 2. Listing age < 5 years (exchange series incomplete)
-    l_age = float(snap_item.get("listing_age_years") or 99.0) if snap_item else 99.0
-    ann_c = int(snap_item.get("annual_filing_count") or snap_item.get("annual_count") or snap_item.get("filings_count") or 99) if snap_item else 99
+    l_age = _safe_listing_age(snap_item) if snap_item else 99.0
+    raw_ann_c = (snap_item.get("annual_filing_count") or snap_item.get("annual_count") or snap_item.get("filings_count")) if snap_item else None
+    ann_c = 99 if (raw_ann_c is None or pd.isna(raw_ann_c)) else int(raw_ann_c)
     if (l_age < 5.0 or ann_c < 6) and ("CAGR" in r_upper or "DEPTH" in r_upper):
         return f"Recent IPO (listed {l_age:.1f} years ago): 5 years of continuous exchange history not yet available."
 
@@ -11595,19 +11652,7 @@ def _format_missing_data(
 
     # Check missing fundamental metrics on snap_item and translate to friendly labels
     if snap_item:
-        missing_friendly = []
-        if snap_item.get("roce_5y_avg") is None and snap_item.get("roce") is None:
-            missing_friendly.append("ROCE (Return on Capital)")
-        if l_age >= 5.0 and snap_item.get("sales_cagr_5y") is None:
-            missing_friendly.append("5-Year Sales Growth")
-        if l_age >= 5.0 and snap_item.get("pat_cagr_5y") is None and not is_base_year_loss:
-            missing_friendly.append("5-Year Profit Growth")
-        if not bool(snap_item.get("is_bfsi", False)) and snap_item.get("debt_to_equity") is None:
-            missing_friendly.append("Debt-to-Equity Ratio")
-        if snap_item.get("current_pe") is None and snap_item.get("current_ev_ebitda") is None:
-            missing_friendly.append("P/E or EV/EBITDA Valuation")
-        if snap_item.get("cmp") is None:
-            missing_friendly.append("Live Market Price (CMP)")
+        missing_friendly = _find_missing_fundamental_fields(snap_item, friendly=True)
         if missing_friendly:
             return f"Missing required metrics: {', '.join(missing_friendly)}."
 
@@ -12566,38 +12611,27 @@ def get_unified_stock_data_health_audit(limit_fresh: int = 2000, force: bool = F
 
             # 3. [RULE 67 CHANGE-RATIONALE: ZERO FALSE-POSITIVE FRESH INVARIANT]
             # Required fundamental metrics completeness gate. A stock CANNOT be certified FRESH if its
-            # required scanner metrics (ROCE, Sales CAGR, PAT CAGR, Debt, Valuation, CMP) are missing/None.
-            missing_fund_fields = []
-            is_bfsi = bool(row.get("is_bfsi", False))
-            listing_age = float(row.get("listing_age_years") or 99.0)
-
-            if row.get("roce_5y_avg") is None and row.get("roce") is None:
-                missing_fund_fields.append("ROCE")
-            if listing_age >= 5.0:
-                if row.get("sales_cagr_5y") is None:
-                    missing_fund_fields.append("sales_cagr_5y")
-                is_base_loss = (row.get("pat_base_year_loss") is True) or (row.get("pat_cagr_5y") == -999.0)
-                if row.get("pat_cagr_5y") is None and not is_base_loss:
-                    missing_fund_fields.append("pat_cagr_5y")
-            if not is_bfsi and row.get("debt_to_equity") is None:
-                missing_fund_fields.append("debt_to_equity")
-            if row.get("current_pe") is None and row.get("current_ev_ebitda") is None:
-                missing_fund_fields.append("valuation (PE/EV-EBITDA)")
-            if row.get("cmp") is None:
-                missing_fund_fields.append("CMP")
+            # required scanner metrics (ROCE, Sales CAGR, PAT CAGR, Debt, Valuation, CMP) are missing/None/NaN.
+            missing_fund_fields = _find_missing_fundamental_fields(row, friendly=False)
 
             is_insuff_status = freshness in ("DATA_INSUFFICIENT", "DATA_UNAVAILABLE", "INCOMPLETE") or snap_st in ("DATA_INSUFFICIENT", "DATA_UNAVAILABLE", "INCOMPLETE")
 
             if missing_fund_fields or is_insuff_status:
                 comp_name = sec_master.get(sym, {}).get("company_name", sym)
-                reason = f"INSUFFICIENT_HISTORICAL_DEPTH: {', '.join(missing_fund_fields)}" if missing_fund_fields else (freshness or "DATA_INSUFFICIENT")
+                reason = f"INSUFFICIENT_HISTORICAL_DEPTH: {', '.join(missing_fund_fields)}" if missing_fund_fields else (freshness or snap_st or "DATA_INSUFFICIENT")
+                if missing_fund_fields:
+                    missing_summary = f"Missing required fundamental metrics: {', '.join(missing_fund_fields)}. Upstream providers lack continuous 5-6 year annual series."
+                else:
+                    missing_summary = _format_missing_data(reason, row.get("filing_gaps"), sym, raw_info=raw_info, snap_item=row)
+                    if not missing_summary or "pending" in missing_summary.lower():
+                        missing_summary = f"Incomplete historical depth in snapshot (status: {snap_st or freshness or 'DATA_INSUFFICIENT'}). Upstream providers lack continuous 5-6 year annual series."
                 ann_p, qtr_p = _resolve_periods(sym, raw_info, row)
                 stale_map[sym] = {
                     "symbol": sym,
                     "company_name": comp_name,
                     "scanner": "FUNDAMENTAL",
                     "reason": reason,
-                    "missing_data_summary": f"Missing required fundamental metrics: {', '.join(missing_fund_fields)}. Upstream providers lack continuous 5-6 year annual series.",
+                    "missing_data_summary": missing_summary,
                     "provider_failures": str(missing_fund_fields),
                     "cooloff_start_at": str(row.get("as_of_date") or now_dt.strftime("%Y-%m-%d")),
                     "cooloff_until": (now_dt + timedelta(days=7)).isoformat(),
