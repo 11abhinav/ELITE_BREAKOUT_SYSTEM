@@ -16,7 +16,11 @@ from zoneinfo import ZoneInfo
 from typing import Optional, Tuple, Dict, Any, List
 IST = ZoneInfo("Asia/Kolkata")
 
-from tradingview_screener import Query, col
+try:
+    from tradingview_screener import Query, col
+except ImportError:
+    Query = None
+    col = None
 from config import WATCHLIST_PATH, DATA_DIR
 
 """
