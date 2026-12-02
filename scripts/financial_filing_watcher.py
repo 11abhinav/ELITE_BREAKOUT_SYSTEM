@@ -1255,9 +1255,9 @@ class FinancialFilingWatcher:
                                 is_ann = (_st_class == "ANNUAL")
                                 is_qtr = (_st_class in ("QUARTERLY", "HALF_YEARLY", "NINE_MONTHS"))
 
-                                # Annual statements: audited full year results or completed March 31 fiscal periods
-                                # (Strict guard: -06-30 and -09-30 are strictly Q1 and Q2/H1, never Annual full-year)
-                                is_genuine_annual = (is_ann or _p.endswith("-03-31")) and not _p.endswith(("-06-30", "-09-30"))
+                                # Annual statements: strictly audited/full-year ANNUAL results
+                                # (Strict guard: Q4 QUARTERLY -03-31 is NOT an ANNUAL statement in rebuild_pit_from_exchange)
+                                is_genuine_annual = is_ann and not _p.endswith(("-06-30", "-09-30"))
                                 if is_genuine_annual:
                                     local_annual_count += 1
                                     try:
@@ -1305,10 +1305,19 @@ class FinancialFilingWatcher:
                     for _r in _ldata if isinstance(_r, dict)
                 )
 
+                _now_d = (as_of_date or date.today())
+                _latest_ann_end_chk = str(latest_annual_rec.get("period_end_date") or "") if latest_annual_rec else ""
+                _is_cal_yr_chk = _latest_ann_end_chk.endswith("-12-31") or any(str(p).endswith("-12-31") for p in annual_years)
+                _exp_ann_yr = ((_now_d.year - 1) if _now_d.month >= 4 else (_now_d.year - 2)) if _is_cal_yr_chk else (_now_d.year if _now_d.month >= 6 else (_now_d.year - 1))
+                has_stale_or_missing_annual = (not annual_years) or (max(annual_years) < (_exp_ann_yr - 1))
+                snap_status_chk = str(snap_row.get("pit_freshness_status") or "").upper() if snap_row else ""
+
                 if (
                     not force_backfill
                     and not has_corrupt_or_empty_raw
                     and has_latest_concluded_quarter
+                    and not has_stale_or_missing_annual
+                    and snap_status_chk not in ("DATA_STALE", "STALE", "PIT_DATA_STALE")
                     and (local_annual_count >= 3 or (not targeted_symbols_set and (not snap_gap_flag or already_bootstrapped)))
                 ):
                     with self._state_lock:
@@ -1353,7 +1362,8 @@ class FinancialFilingWatcher:
                                 source="EXCHANGE_FILING_WATCHER_LATEST_CONFIRMED",
                                 period_end=latest_local_period or latest_concluded_qtr,
                                 notify_admin=False,
-                                force=True,
+                                force=False,
+                                is_fresh_confirmed=(not has_stale_or_missing_annual and snap_status_chk in ("VALID", "FRESH")),
                                 rebuild_snapshot=False,
                                 sync_raw_cache=False,
                                 clear_health_cache=False,
@@ -1652,7 +1662,8 @@ class FinancialFilingWatcher:
                                 source="MARKET_SWEEP_CONFIRMED",
                                 period_end=latest_local_period,
                                 notify_admin=False,
-                                force=True,
+                                force=False,
+                                is_fresh_confirmed=(not has_stale_or_missing_annual and snap_status_chk in ("VALID", "FRESH")),
                                 rebuild_snapshot=False,
                                 sync_raw_cache=False,
                                 clear_health_cache=False,
