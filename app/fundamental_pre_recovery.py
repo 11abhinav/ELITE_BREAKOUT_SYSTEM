@@ -123,8 +123,9 @@ class FundamentalPreRecoveryEngine:
                 from pit_recovery_cache import get_validated_recovery_cache
             self.validated_cache = get_validated_recovery_cache()
         # Cap automated pre-recovery attempts per sweep to protect external ScraperAPI/NSE quotas
-        # Default is 5 symbols per sweep (can be customized via PRE_RECOVERY_LIMIT environment variable).
-        self.global_daily_recovery_limit = int(os.getenv("PRE_RECOVERY_LIMIT", "5"))
+        # Default is uncapped (0) for FILING_WATCHER / targeted runs, and 5 for passive scanner sweeps.
+        default_limit = "0" if self.scanner_name == "FILING_WATCHER" else "5"
+        self.global_daily_recovery_limit = int(os.getenv("PRE_RECOVERY_LIMIT", default_limit))
 
     _generate_deterministic_key = staticmethod(_generate_deterministic_key)
 
@@ -282,16 +283,16 @@ class FundamentalPreRecoveryEngine:
         return list(field_map.keys()), field_map
 
     def build_recovery_queue(
-        self, field_map: Dict[str, List[str]]
+        self, field_map: Dict[str, List[str]], uncapped: bool = False
     ) -> List[Tuple[str, List[str]]]:
         """
         Builds the recovery queue.
         Prioritizes symbols missing the most fields (worst first).
-        If global_daily_recovery_limit > 0, caps the queue; otherwise uncapped (all symbols).
+        If global_daily_recovery_limit > 0 and not uncapped, caps the queue; otherwise uncapped (all symbols).
         Returns: list of (symbol, [missing_fields])
         """
         ordered = sorted(field_map.items(), key=lambda x: len(x[1]), reverse=True)
-        if self.global_daily_recovery_limit > 0:
+        if not uncapped and self.global_daily_recovery_limit > 0:
             return ordered[: self.global_daily_recovery_limit]
         return ordered
 
@@ -532,7 +533,7 @@ class FundamentalPreRecoveryEngine:
         if len(field_map) > 20:
             logger.info(f"   [SCANNER: {self.scanner_name}] [FETCH_DATA] [PRE_RECOVERY] ... and {len(field_map) - 20} more symbols")
 
-        recovery_queue = self.build_recovery_queue(field_map)
+        recovery_queue = self.build_recovery_queue(field_map, uncapped=bool(target_symbols))
         if not recovery_queue:
             logger.info(f"✅ [SCANNER: {self.scanner_name}] [FETCH_DATA] [PRE_RECOVERY] All symbols complete. No recovery needed.")
             return
