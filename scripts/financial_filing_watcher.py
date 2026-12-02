@@ -3450,7 +3450,7 @@ class FinancialFilingWatcher:
                 logger.warning(f"[filling scanner] Active exchange polling encountered non-fatal error: {poll_err}")
 
             # 2c. Execute fundamental data recovery sweep for incomplete symbols (full OR targeted)
-            is_targeted_run = bool(symbol or (stale_only and max_symbols and max_symbols < 50))
+            is_targeted_run = bool(symbol or stale_only)
             try:
                 try:
                     from app.fundamental_pre_recovery import FundamentalPreRecoveryEngine

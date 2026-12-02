@@ -122,10 +122,9 @@ class FundamentalPreRecoveryEngine:
             except ImportError:
                 from pit_recovery_cache import get_validated_recovery_cache
             self.validated_cache = get_validated_recovery_cache()
-        # Cap automated pre-recovery attempts per sweep to protect external ScraperAPI/NSE quotas
-        # Default is uncapped (0) for FILING_WATCHER / targeted runs, and 5 for passive scanner sweeps.
-        default_limit = "0" if self.scanner_name == "FILING_WATCHER" else "5"
-        self.global_daily_recovery_limit = int(os.getenv("PRE_RECOVERY_LIMIT", default_limit))
+        # Default is uncapped (0) everywhere; only cap if PRE_RECOVERY_LIMIT env var is explicitly set > 0.
+        # Calls only happen for symbols with genuinely missing required fields (identified by identify_incomplete_symbols).
+        self.global_daily_recovery_limit = int(os.getenv("PRE_RECOVERY_LIMIT", "0"))
 
     _generate_deterministic_key = staticmethod(_generate_deterministic_key)
 
