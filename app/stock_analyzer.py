@@ -572,19 +572,33 @@ def onboard_qualifying_candidates(max_candidates: int = None, newly_added_master
         watcher = FinancialFilingWatcher() if FinancialFilingWatcher is not None else None
         db_entries = []
 
-        # Gate 1: Real Upstox instrument key required
+        # Gate 1: Real Upstox instrument key required (refresh Upstox master CSV once if any candidate is unmapped)
         mapped_candidates = []
         no_upstox = []
         for sym in candidates:
             summary["checked"] += 1
-            ex = qualifying_map.get(sym, "NSE")
             ikey = mapper.get_instrument_key(sym)
             if not ikey:
                 no_upstox.append(sym)
-                summary["data_insufficient"].append(sym)
-                db_entries.append({"symbol": sym, "exchange": ex, "status": "DATA_INSUFFICIENT", "reason": "No Upstox instrument key"})
             else:
                 mapped_candidates.append(sym)
+        if no_upstox and hasattr(mapper, "_download_master_csv"):
+            try:
+                logger.info(f"🔄 [UNIVERSE ONBOARDING] Refreshing Upstox master CSV for {len(no_upstox)} unmapped candidates: {no_upstox[:10]}")
+                mapper._download_master_csv()
+                still_no_upstox = []
+                for sym in no_upstox:
+                    if mapper.get_instrument_key(sym):
+                        mapped_candidates.append(sym)
+                    else:
+                        still_no_upstox.append(sym)
+                no_upstox = still_no_upstox
+            except Exception as _upx_ref_err:
+                logger.debug(f"Onboarding Upstox master CSV refresh warning: {_upx_ref_err}")
+        for sym in no_upstox:
+            ex = qualifying_map.get(sym, "NSE")
+            summary["data_insufficient"].append(sym)
+            db_entries.append({"symbol": sym, "exchange": ex, "status": "DATA_INSUFFICIENT", "reason": "No Upstox instrument key"})
         if no_upstox:
             logger.info(f"⚠️ [UNIVERSE ONBOARDING] Gate 1 (Upstox Key Missing) FAILED ({len(no_upstox)}): {no_upstox[:25]}")
         logger.info(f"✅ [UNIVERSE ONBOARDING] Gate 1 (Upstox Key) PASSED ({len(mapped_candidates)}/{len(candidates)}): {mapped_candidates[:25]}")
@@ -638,8 +652,10 @@ def onboard_qualifying_candidates(max_candidates: int = None, newly_added_master
 
         promoted_set = set()
 
+        _proj_base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
         def _has_valid_pit_raw(sym_u: str) -> bool:
-            pit_file = os.path.join("data", "pit_raw_filings", f"{sym_u}.json")
+            pit_file = os.path.join(_proj_base, "data", "pit_raw_filings", f"{sym_u}.json")
             if not os.path.exists(pit_file):
                 return False
             try:
@@ -681,15 +697,15 @@ def onboard_qualifying_candidates(max_candidates: int = None, newly_added_master
                     watcher.invalidate_and_rebuild_snapshot(symbol=newly_ok)
                 except Exception as _sre:
                     logger.warning(f"⚠️ Onboarding incremental snapshot rebuild notice: {_sre}")
-            if len(newly_ok) < 15:
+            try:
                 try:
-                    try:
-                        from app.database import upload_pit_raw_bundle_to_db
-                    except ImportError:
-                        from database import upload_pit_raw_bundle_to_db
-                    upload_pit_raw_bundle_to_db()
-                except Exception:
-                    pass
+                    from app.database import upload_pit_raw_bundle_to_db, upload_history_bundle_to_db
+                except ImportError:
+                    from database import upload_pit_raw_bundle_to_db, upload_history_bundle_to_db
+                upload_pit_raw_bundle_to_db()
+                upload_history_bundle_to_db("1d")
+            except Exception as _sync_up_err:
+                logger.debug(f"Onboarding DB bundle sync note: {_sync_up_err}")
             logger.info(f"⚡ [UNIVERSE ONBOARDING REAL-TIME SYNC] Promoted +{len(newly_ok)} stocks into Stock Data Health & Scanners: {newly_ok[:25]}")
 
         # Gate 3a: Promote any candle-validated candidates that ALREADY have local PIT filings immediately

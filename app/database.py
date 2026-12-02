@@ -14608,6 +14608,9 @@ def sync_master_symbols(symbol_rows: list) -> bool:
                             page_size=500
                         )
                     conn.commit()
+                    global _MASTER_SYMBOLS_DB_CACHE, _MASTER_SYMBOLS_DB_CACHE_TS
+                    _MASTER_SYMBOLS_DB_CACHE = None
+                    _MASTER_SYMBOLS_DB_CACHE_TS = 0.0
                     return True
             except Exception as conn_err:
                 err_str = str(conn_err).lower()
