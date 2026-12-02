@@ -12371,7 +12371,42 @@ def get_unified_stock_data_health_audit(limit_fresh: int = 2000, force: bool = F
                 now_dt, fy_end_month=fy_end_m, is_half_yearly=is_half_y
             )
 
-            # If symbol already identified as stale (from cooloff journal/cache), enrich with snapshot metrics
+            # If symbol already identified as stale (from cooloff journal/cache), check if rebuilt snapshot is now verified FRESH
+            if sym in stale_map:
+                item = stale_map[sym]
+                raw_info = raw_cache.get(sym)
+                _item_reason_u = str(item.get("reason") or "").upper()
+                _snap_fresh_u = str(row.get("pit_freshness_status") or "").upper()
+                _snap_stale_y = float(row.get("pit_staleness_years") or 99.0)
+                _snap_gap = bool(row.get("filing_gap_detected", False))
+                _snap_qtr_u = str(row.get("latest_quarterly_period") or "")[:10]
+                _raw_qtr_u = str(raw_info.get("latest_quarterly") or "")[:10] if raw_info else ""
+                _eff_qtr_u = max(_snap_qtr_u, _raw_qtr_u) if (_snap_qtr_u and _raw_qtr_u) else (_snap_qtr_u or _raw_qtr_u)
+                _is_filing_cooloff = any(
+                    k in _item_reason_u for k in ("PIT_STALENESS", "DATA_MISSING_PIT", "STALE_SNAPSHOT", "FILING_GAP", "DATA_STALE")
+                )
+                if (
+                    _is_filing_cooloff
+                    and _snap_fresh_u == "VALID"
+                    and _snap_stale_y <= 2.0
+                    and not _snap_gap
+                    and _eff_qtr_u >= sym_mand_period
+                ):
+                    try:
+                        check_and_restore_stale_stock(
+                            symbol=sym,
+                            source="HEALTH_AUDIT_VERIFIED_FRESH",
+                            period_end=_eff_qtr_u,
+                            notify_admin=False,
+                            force=False,
+                            is_fresh_confirmed=True,
+                            rebuild_snapshot=False,
+                            sync_raw_cache=False,
+                            clear_health_cache=False,
+                        )
+                    except Exception:
+                        pass
+                    del stale_map[sym]
             if sym in stale_map:
                 item = stale_map[sym]
                 raw_info = raw_cache.get(sym)
@@ -18765,7 +18800,6 @@ def get_sweep_progress(sweep_id: str) -> Dict[str, Any]:
         "no_filings": stats.get("NO_FILINGS", 0),
         "quarantined": stats.get("QUARANTINED", 0),
     }
-
 
 
 

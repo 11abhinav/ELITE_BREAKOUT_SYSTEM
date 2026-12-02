@@ -2094,11 +2094,15 @@ class FinancialFilingWatcher:
                     try:
                         logger.info(f"📑 [filling scanner] {sym_u}: Running Tier-3 fallback: searching official SEBI Reg 33 announcement PDFs...")
                         already_covered_periods: Set[str] = set()
+                        covered_annual_periods: Set[str] = set()
                         for it in raw_filings_list:
                             if it.get("revenue") is not None or it.get("net_profit") is not None:
                                 p_e = _normalize_iso_date(it.get("period_end_date") or it.get("toDate"))
                                 if p_e:
                                     already_covered_periods.add(p_e)
+                                    _it_st = str(it.get("statement_type") or it.get("period") or "").upper()
+                                    if classify_statement_type(_it_st, period_end_date=p_e) == "ANNUAL":
+                                        covered_annual_periods.add(p_e)
 
                         # Gather candidate exchange announcements with PDF attachments
                         candidate_anns = []
@@ -2145,6 +2149,9 @@ class FinancialFilingWatcher:
                                     _lp = _normalize_iso_date(_loc.get("period_end_date") or _loc.get("toDate") or _loc.get("date"))
                                     if _lp:
                                         existing_local_covered.add(_lp)
+                                        _loc_st = str(_loc.get("statement_type") or _loc.get("period") or "").upper()
+                                        if classify_statement_type(_loc_st, period_end_date=_lp) == "ANNUAL":
+                                            covered_annual_periods.add(_lp)
 
                         try:
                             from app.data_providers.exchange_pdf_parser import ExchangePdfParser, is_financial_result_announcement
@@ -2178,10 +2185,12 @@ class FinancialFilingWatcher:
                                     p_cand = None
 
                             if p_cand:
-                                if p_cand in already_covered_periods:
-                                    continue
-                                if p_cand in existing_local_covered:
-                                    continue
+                                needs_annual_for_fy = p_cand.endswith(("-03-31", "-12-31")) and (p_cand not in covered_annual_periods)
+                                if not needs_annual_for_fy:
+                                    if p_cand in already_covered_periods:
+                                        continue
+                                    if p_cand in existing_local_covered:
+                                        continue
                                 if min_cutoff and p_cand < min_cutoff:
                                     continue
                                 ann["period_end_date"] = p_cand
@@ -2189,10 +2198,14 @@ class FinancialFilingWatcher:
 
                         if uncovered_pdf_anns:
                             pdf_parser = getattr(_tls, "pdf_parser", None) or ExchangePdfParser()
+                            _xml_covered_for_pdf = {
+                                p for p in already_covered_periods
+                                if not (p.endswith(("-03-31", "-12-31")) and p not in covered_annual_periods)
+                            }
                             pdf_recs = pdf_parser.fetch_pdf_fallback_records(
                                 symbol=sym_u,
                                 announcements=uncovered_pdf_anns,
-                                existing_xml_periods=set(already_covered_periods),
+                                existing_xml_periods=_xml_covered_for_pdf,
                                 min_cutoff=min_cutoff,
                                 skip_urls=tried_pdf_urls,
                             )
