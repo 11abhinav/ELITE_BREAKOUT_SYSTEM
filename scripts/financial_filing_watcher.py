@@ -1467,14 +1467,17 @@ class FinancialFilingWatcher:
 
                 # ── CONSOLIDATED BOOTSTRAP DECISION ──
                 # If a symbol previously attempted bootstrap and local raw data has valid filings,
-                # do not infinitely re-attempt full backfill on every run for unresolvable exchange gaps.
+                # do not infinitely re-attempt full backfill on every cron run for unresolvable exchange gaps.
+                # However, when explicitly targeted by admin/user (is_targeted_symbol), always allow gap/tail/depth healing
+                # so min_cutoff=2020-01-01 is used instead of HISTORY COMPLETE (min_cutoff=latest_local_period).
+                _allow_heal = (not already_bootstrapped) or is_targeted_symbol
                 needs_bootstrap = (
                     force_backfill
                     or has_corrupt_or_empty_raw
                     or (len(sorted_annual_years) == 0 and not is_struct_ineligible)
-                    or (freshness not in ("FRESH", "VALID") and not already_bootstrapped)
+                    or (freshness not in ("FRESH", "VALID") and _allow_heal)
                     or not latest_local_period
-                    or (not already_bootstrapped and (
+                    or (_allow_heal and (
                         snap_gap_flag
                         or not snap_annual
                         or has_intermediate_gap
