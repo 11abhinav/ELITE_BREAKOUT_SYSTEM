@@ -713,7 +713,7 @@ def rebuild_canonical_pit_dataset(
     _get_pit_filings("INFY", allow_live_refresh=False)
     _load_valuation_medians_cache()
 
-    # Set worker pool size
+    # Set worker pool size (avoid nested ThreadPoolExecutor for small delta batches <= 15)
     worker_count = max_workers or min(16, os.cpu_count() or 8, max(1, total_symbols))
     rows: List[Dict[str, Any]] = []
 
@@ -721,21 +721,32 @@ def rebuild_canonical_pit_dataset(
     if run_ctx and hasattr(run_ctx, "heartbeat"):
         run_ctx.heartbeat(force=True)
 
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        future_map = {executor.submit(compute_canonical_symbol_row, sym, as_of): sym for sym in symbols_to_process}
-        for idx, future in enumerate(as_completed(future_map), 1):
+    if total_symbols <= 15:
+        for idx, sym in enumerate(symbols_to_process, 1):
             try:
-                row = future.result()
+                row = compute_canonical_symbol_row(sym, as_of)
                 rows.append(row)
             except Exception as row_err:
-                sym_failed = future_map[future]
-                logger.error(f"❌ [filling scanner] [PIT_REBUILD] Failed to compute row for {sym_failed}: {row_err}")
+                logger.error(f"❌ [filling scanner] [PIT_REBUILD] Failed to compute row for {sym}: {row_err}")
+            if run_ctx and hasattr(run_ctx, "heartbeat"):
+                run_ctx.heartbeat(force=True)
+            logger.info(f"⚡ [filling scanner] [PIT_REBUILD] Progress: {idx}/{total_symbols} ({idx * 100 // total_symbols}%) [{sym}]")
+    else:
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            future_map = {executor.submit(compute_canonical_symbol_row, sym, as_of): sym for sym in symbols_to_process}
+            for idx, future in enumerate(as_completed(future_map), 1):
+                try:
+                    row = future.result()
+                    rows.append(row)
+                except Exception as row_err:
+                    sym_failed = future_map[future]
+                    logger.error(f"❌ [filling scanner] [PIT_REBUILD] Failed to compute row for {sym_failed}: {row_err}")
 
-            # Pulse heartbeat and log progress every 50 symbols or on completion
-            if idx % 50 == 0 or idx == total_symbols:
-                if run_ctx and hasattr(run_ctx, "heartbeat"):
-                    run_ctx.heartbeat(force=True)
-                logger.info(f"⚡ [filling scanner] [PIT_REBUILD] Progress: {idx}/{total_symbols} ({idx * 100 // total_symbols}%)")
+                # Pulse heartbeat and log progress every 50 symbols or on completion
+                if idx % 50 == 0 or idx == total_symbols:
+                    if run_ctx and hasattr(run_ctx, "heartbeat"):
+                        run_ctx.heartbeat(force=True)
+                    logger.info(f"⚡ [filling scanner] [PIT_REBUILD] Progress: {idx}/{total_symbols} ({idx * 100 // total_symbols}%)")
 
     df_new = pd.DataFrame(rows)
 
