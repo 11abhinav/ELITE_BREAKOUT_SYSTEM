@@ -850,6 +850,15 @@ class FinancialFilingWatcher:
                     clear_unified_stock_data_health_cache()
                 except Exception:
                     pass
+            try:
+                from app.dashboard_server import _invalidate_all_stock_data_health_caches
+                _invalidate_all_stock_data_health_caches()
+            except Exception:
+                try:
+                    from dashboard_server import _invalidate_all_stock_data_health_caches
+                    _invalidate_all_stock_data_health_caches()
+                except Exception:
+                    pass
 
             # Invariant: BUILD COMPLETE != DATA COMPLETE != SCANNER READY
             # Verify completeness before declaring FRESH.
@@ -1201,9 +1210,9 @@ class FinancialFilingWatcher:
         synced_batch_num = [0]
         last_synced_time = [time.time()]
         TIME_SYNC_INTERVAL = float(os.getenv("FILING_WATCHER_TIME_SYNC_INTERVAL", "300.0"))  # 5 minutes periodic heartbeat sync
-        BATCH_SYNC_SIZE = int(os.getenv("FILING_WATCHER_BATCH_SYNC_SIZE", "25"))  # Progress sync after every 25 completed stocks
-        # For targeted <=50-stock batches, rebuild ONCE cleanly at final completion instead of rebuilding every 5 symbols
-        _default_fetch_thresh = max(25, len(symbols) + 1) if len(symbols) <= 50 else 25
+        BATCH_SYNC_SIZE = int(os.getenv("FILING_WATCHER_BATCH_SYNC_SIZE", "5"))  # Progress sync after every 5 completed stocks
+        # Rebuild local canonical parquet, sync DB, and invalidate UI health cache after every 5 fetched stocks (and any remainder <5 at final completion)
+        _default_fetch_thresh = 5
         FETCHED_SYNC_THRESHOLD = int(os.getenv("FILING_WATCHER_FETCHED_THRESHOLD", str(_default_fetch_thresh)))
 
         # [FIX-6] Cache latest_concluded_quarter ONCE per run (called 861 times otherwise with same arg)
