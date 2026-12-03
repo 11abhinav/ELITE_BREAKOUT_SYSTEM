@@ -478,12 +478,7 @@ class FundamentalPreRecoveryEngine:
                 logger.error(f"❌ [SCANNER: {self.scanner_name}] [FETCH_DATA] [PRE_RECOVERY] Failed to load PIT parquet: {e}")
                 return
 
-        if target_symbols and df is not None and "symbol" in df.columns:
-            t_set = {str(s).strip().upper() for s in target_symbols if s}
-            if t_set:
-                df = df[df["symbol"].astype(str).str.strip().str.upper().isin(t_set)].copy()
-                if df.empty:
-                    return
+        t_set = {str(s).strip().upper() for s in target_symbols if s} if target_symbols else set()
 
         total_universe = len(df)
         schema_audit = self.validate_pre_recovery_cache_schema(df)
@@ -493,6 +488,9 @@ class FundamentalPreRecoveryEngine:
             )
 
         incomplete_symbols, field_map = self.identify_incomplete_symbols(df)
+        if t_set:
+            field_map = {sym: flds for sym, flds in field_map.items() if str(sym).strip().upper() in t_set}
+            incomplete_symbols = list(field_map.keys())
 
         try:
             try:
@@ -507,7 +505,7 @@ class FundamentalPreRecoveryEngine:
         except Exception:
             active_cooloff = set()
 
-        if active_cooloff:
+        if active_cooloff and not t_set:
             cooloff_set = set(str(s).strip().upper() for s in active_cooloff)
             orig_incomp = len(field_map)
             field_map = {sym: flds for sym, flds in field_map.items() if str(sym).strip().upper() not in cooloff_set}
@@ -575,13 +573,17 @@ class FundamentalPreRecoveryEngine:
                 except Exception as _rm_err:
                     logger.debug(f"[PRE_RECOVERY] Cool-off removal notice for {symbol}: {_rm_err}")
             elif metrics.overall_status == FundamentalStatus.PARTIAL_RECOVERY or has_recovered:
+                if metrics.recovered_fields:
+                    self.persist_verified_record(df, symbol, metrics)
+                    promoted_count += 1
+                    promoted_symbols.append(symbol)
                 unrecovered = [f for f in missing_fields if f not in (metrics.recovered_fields or {})]
                 # Exclude structurally exempt fields for young companies before sending to cool-off
                 sym_row = df[df["symbol"] == symbol] if "symbol" in df.columns else None
                 l_age = float(sym_row.iloc[0].get("listing_age_years") or 99.0) if (sym_row is not None and not sym_row.empty) else 99.0
                 actionable_unrecovered = []
                 for f in unrecovered:
-                    if f in ("sales_cagr_5y", "pat_cagr_5y") and l_age < 5.0:
+                    if f in ("sales_cagr_5y", "pat_cagr_5y") and l_age < 6.0:
                         continue
                     if f in ("share_dilution_3y", "share_dilution_3y_pct") and l_age < 3.0:
                         continue
@@ -589,7 +591,7 @@ class FundamentalPreRecoveryEngine:
 
                 if actionable_unrecovered:
                     logger.info(
-                        f"⚠️ [PRE_RECOVERY] {symbol}: recovery_status=PARTIAL_SUCCESS | promotion_status=BLOCKED | "
+                        f"⚠️ [PRE_RECOVERY] {symbol}: recovery_status=PARTIAL_SUCCESS | promotion_status=PARTIAL_PERSISTED | "
                         f"unrecovered_fields={actionable_unrecovered} | recovered_fields={list((metrics.recovered_fields or {}).keys())}"
                     )
                     try:
@@ -611,9 +613,17 @@ class FundamentalPreRecoveryEngine:
                         logger.debug(f"Cool-off notice for {symbol}: {_c_err}")
                 else:
                     logger.info(
-                        f"⚠️ [PRE_RECOVERY] {symbol}: recovery_status=PARTIAL_SUCCESS | promotion_status=BLOCKED | "
-                        f"promotion_reason=VALIDATION_INCOMPLETE | recovered_fields={list((metrics.recovered_fields or {}).keys())}"
+                        f"✅ [PRE_RECOVERY] {symbol}: recovery_status=SUCCESS_EXEMPT_COMPLETE | promotion_status=PROMOTED | "
+                        f"recovered_fields={list((metrics.recovered_fields or {}).keys())}"
                     )
+                    try:
+                        try:
+                            from database import remove_symbol_from_cooloff
+                        except ImportError:
+                            from app.database import remove_symbol_from_cooloff
+                        remove_symbol_from_cooloff(symbol=symbol, scanner="ALL")
+                    except Exception:
+                        pass
             else:
                 audit_reason = metrics.rejection_reason or metrics.overall_status.value
                 logger.info(

@@ -1311,12 +1311,32 @@ class FinancialFilingWatcher:
                 _exp_ann_yr = ((_now_d.year - 1) if _now_d.month >= 4 else (_now_d.year - 2)) if _is_cal_yr_chk else (_now_d.year if _now_d.month >= 6 else (_now_d.year - 1))
                 has_stale_or_missing_annual = (not annual_years) or (max(annual_years) < (_exp_ann_yr - 1))
                 snap_status_chk = str(snap_row.get("pit_freshness_status") or "").upper() if snap_row else ""
+                _snap_age_val = snap_row.get("listing_age_years") if snap_row else None
+                try:
+                    _snap_age_f = float(_snap_age_val) if (_snap_age_val is not None and not pd.isna(_snap_age_val)) else 99.0
+                except Exception:
+                    _snap_age_f = 99.0
+                _snap_is_bfsi = bool(snap_row.get("is_bfsi", False)) if snap_row else False
+                _snap_base_loss = bool(snap_row.get("pat_base_year_loss", False)) if snap_row else False
+                _snap_sales5y = snap_row.get("sales_cagr_5y") if snap_row else None
+                _snap_pat5y = snap_row.get("pat_cagr_5y") if snap_row else None
+                _missing_5y_cagr = (
+                    ((not _snap_is_bfsi) and (_snap_sales5y is None or pd.isna(_snap_sales5y)))
+                    or ((not _snap_base_loss) and (_snap_pat5y is None or pd.isna(_snap_pat5y)))
+                )
+                needs_5y_annual_backfill = bool(
+                    _missing_5y_cagr
+                    and _snap_age_f >= 6.0
+                    and local_annual_count < 6
+                    and not prev_sym_state.get("historical_backfill_attempted", False)
+                )
 
                 if (
                     not force_backfill
                     and not has_corrupt_or_empty_raw
                     and has_latest_concluded_quarter
                     and not has_stale_or_missing_annual
+                    and not needs_5y_annual_backfill
                     and snap_status_chk not in ("DATA_STALE", "STALE", "PIT_DATA_STALE")
                     and (local_annual_count >= 3 or (not targeted_symbols_set and (not snap_gap_flag or already_bootstrapped)))
                 ):
@@ -2469,11 +2489,13 @@ class FinancialFilingWatcher:
                             "latest_annual_date": latest_ann_p,
                             "snapshot_status": freshness,
                             "bootstrap_completed": True,
+                            "historical_backfill_attempted": True,
                             "last_polled_at": now_ist_str,
                             "last_active_poll_at": now_ist_str,
                         }
                     else:
                         self.state[sym_u]["bootstrap_completed"] = True
+                        self.state[sym_u]["historical_backfill_attempted"] = True
                         self.state[sym_u]["last_polled_at"] = now_ist_str
                         self.state[sym_u]["last_active_poll_at"] = now_ist_str
                         if latest_local_period:

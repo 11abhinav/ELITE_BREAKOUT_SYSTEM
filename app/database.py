@@ -11537,14 +11537,25 @@ def _find_missing_fundamental_fields(row: Optional[Dict[str, Any]], friendly: bo
         return []
     missing: List[str] = []
     is_bfsi = _safe_is_bfsi(row)
-    listing_age = _safe_listing_age(row)
+    raw_age = row.get("listing_age_years")
+    raw_ann_cnt = row.get("annual_filing_count") or row.get("annual_count") or row.get("financial_periods_used")
+    try:
+        ann_cnt = int(raw_ann_cnt) if (raw_ann_cnt is not None and not pd.isna(raw_ann_cnt)) else None
+    except Exception:
+        ann_cnt = None
+    if raw_age is None or pd.isna(raw_age):
+        # If listing age is unknown and fewer than 6 annual filings exist, do not assume >=6Y history
+        listing_age = 99.0 if (ann_cnt is None or ann_cnt >= 6) else float(ann_cnt)
+    else:
+        listing_age = _safe_listing_age(row)
 
     if is_bfsi:
         if _is_missing_metric_val(row.get("roe_5y_avg")) and _is_missing_metric_val(row.get("roe")):
             missing.append("ROE (Return on Equity)" if friendly else "ROE")
     elif _is_missing_metric_val(row.get("roce_5y_avg")) and _is_missing_metric_val(row.get("roce")):
         missing.append("ROCE (Return on Capital)" if friendly else "ROCE")
-    if listing_age >= 5.0:
+    # 5-year point-to-point CAGR requires 6 annual fiscal year-ends (~6.0 years of public history)
+    if listing_age >= 6.0:
         if not is_bfsi and _is_missing_metric_val(row.get("sales_cagr_5y")):
             missing.append("5-Year Sales Growth" if friendly else "sales_cagr_5y")
         raw_pat_cagr = row.get("pat_cagr_5y")
@@ -12383,14 +12394,27 @@ def get_unified_stock_data_health_audit(limit_fresh: int = 2000, force: bool = F
                 _raw_qtr_u = str(raw_info.get("latest_quarterly") or "")[:10] if raw_info else ""
                 _eff_qtr_u = max(_snap_qtr_u, _raw_qtr_u) if (_snap_qtr_u and _raw_qtr_u) else (_snap_qtr_u or _raw_qtr_u)
                 _is_filing_cooloff = any(
-                    k in _item_reason_u for k in ("PIT_STALENESS", "DATA_MISSING_PIT", "STALE_SNAPSHOT", "FILING_GAP", "DATA_STALE")
+                    k in _item_reason_u
+                    for k in (
+                        "PIT_STALENESS",
+                        "DATA_MISSING_PIT",
+                        "STALE_SNAPSHOT",
+                        "FILING_GAP",
+                        "DATA_STALE",
+                        "PARTIAL_RECOVERY_UNRESOLVED",
+                        "DATA_CONFLICT_ACROSS",
+                        "RECOVERY_UNAVAILABLE",
+                        "INSUFFICIENT_HISTORICAL_DEPTH",
+                    )
                 )
+                _missing_now = _find_missing_fundamental_fields(row, friendly=False)
                 if (
                     _is_filing_cooloff
                     and _snap_fresh_u == "VALID"
                     and _snap_stale_y <= 2.0
                     and not _snap_gap
                     and _eff_qtr_u >= sym_mand_period
+                    and not _missing_now
                 ):
                     try:
                         check_and_restore_stale_stock(
@@ -18800,6 +18824,7 @@ def get_sweep_progress(sweep_id: str) -> Dict[str, Any]:
         "no_filings": stats.get("NO_FILINGS", 0),
         "quarantined": stats.get("QUARANTINED", 0),
     }
+
 
 
 
