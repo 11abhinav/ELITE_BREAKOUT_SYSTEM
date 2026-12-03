@@ -571,8 +571,27 @@ class DataAvailabilityAuditor:
 
         field_resolved_source = trace.get("field_sources", {}).get(fld)
         if field_resolved_source is None and trace.get("recovered_source") == "CANONICAL_LOCAL":
-            field_resolved_source = "CANONICAL_LOCAL"
-        canonical_hit = bool(field_resolved_source == "CANONICAL_LOCAL")
+            # Only inherit symbol-level CANONICAL_LOCAL when the field was not classified as a failure/unavailable state
+            if cls not in (
+                AvailabilityClassification.PARSER_OR_FIELD_MAPPING_FAILURE,
+                AvailabilityClassification.STRUCTURALLY_UNSUPPORTED,
+                AvailabilityClassification.INVALID_CAGR_BASE,
+                AvailabilityClassification.REFERENCE_ONLY_AVAILABLE,
+                AvailabilityClassification.SCREENER_ONLY_DATA_SOURCE,
+                AvailabilityClassification.CONFIRMED_NO_DATA_ANYWHERE,
+                AvailabilityClassification.DATA_UNAVAILABLE_VERIFIED,
+                AvailabilityClassification.INSUFFICIENT_HISTORICAL_DEPTH,
+                AvailabilityClassification.HISTORICAL_FILING_GAP,
+                AvailabilityClassification.PROVIDER_FAILURE,
+                AvailabilityClassification.SYMBOL_MAPPING_FAILURE,
+                AvailabilityClassification.VALUATION_CACHE_MISSING,
+                AvailabilityClassification.TIER1_RECOVERY_NOT_EXHAUSTED,
+            ):
+                field_resolved_source = "CANONICAL_LOCAL"
+        canonical_hit = bool(
+            field_resolved_source == "CANONICAL_LOCAL"
+            and cls != AvailabilityClassification.PARSER_OR_FIELD_MAPPING_FAILURE
+        )
 
         if canonical_hit:
             source_of_truth = "CANONICAL_LOCAL"

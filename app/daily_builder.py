@@ -19,8 +19,85 @@ IST = ZoneInfo("Asia/Kolkata")
 try:
     from tradingview_screener import Query, col
 except ImportError:
-    Query = None
-    col = None
+    class _FallbackColumn:
+        def __init__(self, name: str):
+            self.name = name
+
+        def isin(self, values):
+            return {"left": self.name, "operation": "in_range", "right": list(values)}
+
+        def __ge__(self, value):
+            return {"left": self.name, "operation": "egreater", "right": value}
+
+    class _FallbackQuery:
+        def __init__(self):
+            self._markets = ["india"]
+            self._columns = []
+            self._filters = []
+            self._limit = 5000
+
+        def set_markets(self, *markets):
+            self._markets = list(markets)
+            return self
+
+        def select(self, *columns):
+            self._columns = list(columns)
+            return self
+
+        def where(self, *expressions):
+            self._filters.extend(expressions)
+            return self
+
+        def limit(self, n: int):
+            self._limit = int(n)
+            return self
+
+        def get_scanner_data(self):
+            import requests
+            market = self._markets[0] if self._markets else "india"
+            url = f"https://scanner.tradingview.com/{market}/scan"
+            payload = {
+                "markets": self._markets,
+                "symbols": {},
+                "options": {"lang": "en"},
+                "columns": self._columns,
+                "filter": self._filters,
+                "filter2": {
+                    "operator": "and",
+                    "operands": [
+                        {
+                            "operation": {
+                                "operator": "or",
+                                "operands": [
+                                    {"operation": {"operator": "and", "operands": [{"expression": {"left": "type", "operation": "equal", "right": "stock"}}, {"expression": {"left": "typespecs", "operation": "has", "right": ["common"]}}]}},
+                                    {"operation": {"operator": "and", "operands": [{"expression": {"left": "type", "operation": "equal", "right": "stock"}}, {"expression": {"left": "typespecs", "operation": "has", "right": ["preferred"]}}]}},
+                                    {"operation": {"operator": "and", "operands": [{"expression": {"left": "type", "operation": "equal", "right": "dr"}}]}},
+                                    {"operation": {"operator": "and", "operands": [{"expression": {"left": "type", "operation": "equal", "right": "fund"}}, {"expression": {"left": "typespecs", "operation": "has_none_of", "right": ["etf", "mutual", "closedend"]}}]}},
+                                ],
+                            }
+                        },
+                        {"expression": {"left": "typespecs", "operation": "has_none_of", "right": ["pre-ipo"]}},
+                    ],
+                },
+                "sort": {"sortBy": "market_cap_basic", "sortOrder": "desc"},
+                "range": [0, self._limit],
+                "ignore_unknown_fields": False,
+            }
+            resp = requests.post(url, json=payload, timeout=30)
+            resp.raise_for_status()
+            data = resp.json()
+            total = int(data.get("totalCount", 0))
+            rows = []
+            for item in data.get("data", []):
+                vals = item.get("d", [])
+                row = {"ticker": item.get("s", "")}
+                for idx, cname in enumerate(self._columns):
+                    row[cname] = vals[idx] if idx < len(vals) else None
+                rows.append(row)
+            return total, pd.DataFrame(rows, columns=["ticker"] + self._columns)
+
+    Query = _FallbackQuery
+    col = _FallbackColumn
 from config import WATCHLIST_PATH, DATA_DIR
 
 """
