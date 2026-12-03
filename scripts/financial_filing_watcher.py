@@ -1218,6 +1218,123 @@ class FinancialFilingWatcher:
         # [FIX-6] Cache latest_concluded_quarter ONCE per run (called 861 times otherwise with same arg)
         _run_latest_concluded_qtr: str = get_latest_concluded_quarter(as_of)
 
+        def _heal_and_sync_batch(batch_syms: List[str], reason_label: str) -> None:
+            """End-to-end heal (1D prices + FundamentalPreRecoveryEngine), local+DB sync, snapshot rebuild, and UI health refresh for a <=5-stock batch."""
+            if not batch_syms:
+                return
+            try:
+                try:
+                    from app.database import (
+                        download_history_bundle_from_db,
+                        upload_history_bundle_to_db,
+                        check_and_restore_stale_stock,
+                        clear_unified_stock_data_health_cache,
+                        get_unified_stock_data_health_audit,
+                        upload_pit_raw_bundle_to_db,
+                    )
+                    from app.data_providers.unified_fetcher import UnifiedFetcher
+                    from app.fundamental_pre_recovery import FundamentalPreRecoveryEngine
+                except ImportError:
+                    from database import (
+                        download_history_bundle_from_db,
+                        upload_history_bundle_to_db,
+                        check_and_restore_stale_stock,
+                        clear_unified_stock_data_health_cache,
+                        get_unified_stock_data_health_audit,
+                        upload_pit_raw_bundle_to_db,
+                    )
+                    from data_providers.unified_fetcher import UnifiedFetcher
+                    from fundamental_pre_recovery import FundamentalPreRecoveryEngine
+            except Exception as _imp_err:
+                logger.debug(f"[filling scanner] Batch heal import note ({reason_label}): {_imp_err}")
+                download_history_bundle_from_db = upload_history_bundle_to_db = None
+                check_and_restore_stale_stock = clear_unified_stock_data_health_cache = get_unified_stock_data_health_audit = None
+                upload_pit_raw_bundle_to_db = None
+                UnifiedFetcher = FundamentalPreRecoveryEngine = None
+
+            # 1. Sync 1D price history for this batch so valuation (EV/EBITDA) can be computed
+            if UnifiedFetcher is not None:
+                try:
+                    if download_history_bundle_from_db:
+                        try:
+                            download_history_bundle_from_db("1d")
+                        except Exception:
+                            pass
+                    UnifiedFetcher().fetch_history_batch(batch_syms, interval="1d", lookback_days=365)
+                    if upload_history_bundle_to_db:
+                        try:
+                            upload_history_bundle_to_db("1d")
+                        except Exception:
+                            pass
+                except Exception as _p_err:
+                    logger.warning(f"[filling scanner] Batch 1D price sync note ({reason_label}): {_p_err}")
+
+            # 2. Run FundamentalPreRecoveryEngine (ROCE, D/E, valuation) for this batch
+            if FundamentalPreRecoveryEngine is not None:
+                try:
+                    FundamentalPreRecoveryEngine(scanner_name="FILING_WATCHER").execute_pre_scan_sweep(
+                        target_symbols=batch_syms
+                    )
+                except Exception as _rec_err:
+                    logger.warning(f"[filling scanner] Batch pre-recovery note ({reason_label}): {_rec_err}")
+
+            # 3. Persist state + rebuild canonical snapshot delta (local parquet + Postgres DB)
+            self._save_state()
+            with events_lock:
+                synced_symbols.update(batch_syms)
+
+            if rebuild_on_batch:
+                try:
+                    self.invalidate_and_rebuild_snapshot(symbol=batch_syms, as_of_date=as_of_date, run_ctx=run_ctx)
+                    logger.info(
+                        f"💾 [filling scanner] [{reason_label}] Persisted {len(batch_syms)} stocks to Postgres DB & local snapshot: "
+                        f"Stocks: {batch_syms[:8]}..."
+                    )
+                except Exception as _snap_rebuild_err:
+                    logger.warning(f"[filling scanner] Batch snapshot rebuild note ({reason_label}): {_snap_rebuild_err}")
+                    if upload_pit_raw_bundle_to_db:
+                        try:
+                            upload_pit_raw_bundle_to_db()
+                        except Exception:
+                            pass
+            elif upload_pit_raw_bundle_to_db:
+                try:
+                    upload_pit_raw_bundle_to_db()
+                except Exception:
+                    pass
+
+            # 4. Auto-restore stale flags & immediately refresh UI health audit cache
+            if check_and_restore_stale_stock:
+                restored_in_batch = 0
+                for _bsym in batch_syms:
+                    try:
+                        if check_and_restore_stale_stock(
+                            symbol=_bsym,
+                            source="FILING_WATCHER_BATCH_HEAL",
+                            notify_admin=False,
+                            force=False,
+                            rebuild_snapshot=False,
+                            sync_raw_cache=False,
+                            clear_health_cache=False,
+                        ):
+                            restored_in_batch += 1
+                    except Exception:
+                        pass
+                if clear_unified_stock_data_health_cache:
+                    try:
+                        clear_unified_stock_data_health_cache()
+                    except Exception:
+                        pass
+                if get_unified_stock_data_health_audit:
+                    try:
+                        get_unified_stock_data_health_audit(force_refresh=True)
+                    except Exception:
+                        pass
+                logger.info(
+                    f"✅ [filling scanner] [{reason_label}] UI health cache refreshed "
+                    f"(restored={restored_in_batch}/{len(batch_syms)})."
+                )
+
         def _process_symbol(sym: str) -> None:
             sym_u = sym.strip().upper()
             is_targeted_symbol = bool(targeted_symbols_set and sym_u in targeted_symbols_set)
@@ -2046,11 +2163,24 @@ class FinancialFilingWatcher:
                     and (r.get("revenue") is not None or r.get("net_profit") is not None)
                     for r in raw_filings_list
                 )
+                _min_recent_annual_dt = (as_of - timedelta(days=730)).strftime("%Y-%m-%d")
+                has_recent_annual_anywhere = any(
+                    (_normalize_iso_date(r.get("period_end_date") or r.get("toDate") or r.get("date")) or "") >= _min_recent_annual_dt
+                    and classify_statement_type(
+                        str(r.get("statement_type") or r.get("period") or "").upper(),
+                        period_end_date=_normalize_iso_date(r.get("period_end_date") or r.get("toDate") or r.get("date")),
+                    ) == "ANNUAL"
+                    and (r.get("revenue") is not None or r.get("net_profit") is not None)
+                    for r in (list(raw_filings_list) + (list(_ldata) if isinstance(_ldata, list) else []))
+                    if isinstance(r, dict)
+                )
+                needs_recent_annual_fallback = (not has_recent_annual_anywhere) and (not is_struct_ineligible)
                 should_poll_bse = bool(
                     (bse_prov is not None)
                     and not direct_sweep_success
                     and (
                         is_bse_only
+                        or needs_recent_annual_fallback
                         or (not nse_has_facts and (not has_latest_concluded_facts or not has_latest_concluded_quarter))
                         or (not has_structured_facts and (needs_bootstrap or not market_sweep_ok))
                     )
@@ -2115,7 +2245,8 @@ class FinancialFilingWatcher:
                 should_run_tier3_pdf = bool(
                     not direct_sweep_success
                     and (
-                        (not has_latest_concluded_facts and not has_latest_concluded_quarter)
+                        needs_recent_annual_fallback
+                        or (not has_latest_concluded_facts and not has_latest_concluded_quarter)
                         or (not has_structured_facts and (needs_bootstrap or not market_sweep_ok))
                     )
                 )
@@ -2587,39 +2718,7 @@ class FinancialFilingWatcher:
                         b_num = synced_batch_num[0]
                         pct = round((curr_c / total_syms) * 100, 1)
 
-                        # 1. Atomically persist watcher state
-                        self._save_state()
-
-                        # 2. Upload newly ingested raw filings bundle to DB and rebuild snapshot delta
-                        with events_lock:
-                            synced_symbols.update(to_sync_syms_batch)
-                        # Rebuild canonical snapshot delta and upload bundle + parquet to Postgres DB
-                        if rebuild_on_batch:
-                            try:
-                                self.invalidate_and_rebuild_snapshot(symbol=to_sync_syms_batch, run_ctx=run_ctx)
-                                logger.info(
-                                    f"💾 [filling scanner] [BATCH {b_num} DB SYNC: {sync_reason}] Persisted {len(to_sync_syms_batch)} stocks to Postgres DB: "
-                                    f"Rebuilt canonical snapshot delta & uploaded raw bundle. Stocks: {to_sync_syms_batch[:8]}..."
-                                )
-                            except Exception as _snap_rebuild_err:
-                                logger.warning(f"[filling scanner] Batch snapshot rebuild note: {_snap_rebuild_err}")
-                                try:
-                                    try:
-                                        from app.database import upload_pit_raw_bundle_to_db
-                                    except ImportError:
-                                        from database import upload_pit_raw_bundle_to_db
-                                    upload_pit_raw_bundle_to_db()
-                                except Exception as _up_batch_err:
-                                    logger.warning(f"[filling scanner] Batch raw bundle fallback upload note: {_up_batch_err}")
-                        else:
-                            try:
-                                try:
-                                    from app.database import upload_pit_raw_bundle_to_db
-                                except ImportError:
-                                    from database import upload_pit_raw_bundle_to_db
-                                upload_pit_raw_bundle_to_db()
-                            except Exception:
-                                pass
+                        _heal_and_sync_batch(to_sync_syms_batch, f"BATCH {b_num} DB SYNC: {sync_reason}")
 
                         logger.info(
                             f"💾 [filling scanner] [BATCH {b_num} DB SYNC COMPLETE: {sync_reason}] [{curr_c}/{total_syms}] ({pct}%) | "
@@ -2763,9 +2862,9 @@ class FinancialFilingWatcher:
         unrebuilt = sorted(list((all_disc_syms | set(remaining_syms) | actually_fetched_syms) - synced_symbols))
 
         if unrebuilt and rebuild_on_batch:
-            logger.info(f"🔄 [filling scanner] Running final snapshot rebuild for {len(unrebuilt)} remaining fetched symbols: {unrebuilt[:10]}...")
+            logger.info(f"🔄 [filling scanner] Running final heal + snapshot rebuild for {len(unrebuilt)} remaining fetched symbols: {unrebuilt[:10]}...")
             try:
-                self.invalidate_and_rebuild_snapshot(symbol=unrebuilt, as_of_date=as_of_date, run_ctx=run_ctx)
+                _heal_and_sync_batch(unrebuilt, f"FINAL_TAIL ({len(unrebuilt)} stocks)")
             except Exception as auto_rb_err:
                 logger.warning(f"[filling scanner] Final snapshot rebuild error: {auto_rb_err}")
         elif not rebuild_on_batch:
@@ -3507,20 +3606,44 @@ class FinancialFilingWatcher:
             except Exception as poll_err:
                 logger.warning(f"[filling scanner] Active exchange polling encountered non-fatal error: {poll_err}")
 
-            # 2c. Execute fundamental data recovery sweep for incomplete symbols (full OR targeted)
+            # 2c. Ensure 1D price history + run fundamental data recovery sweep for incomplete/stale symbols
             is_targeted_run = bool(symbol or stale_only)
+            sweep_targets = target_symbols if is_targeted_run else None
+            if is_targeted_run and sweep_targets:
+                try:
+                    try:
+                        from app.database import download_history_bundle_from_db, upload_history_bundle_to_db
+                        from app.data_providers.unified_fetcher import UnifiedFetcher
+                    except ImportError:
+                        from database import download_history_bundle_from_db, upload_history_bundle_to_db
+                        from data_providers.unified_fetcher import UnifiedFetcher
+                    try:
+                        download_history_bundle_from_db("1d")
+                    except Exception:
+                        pass
+                    fetcher = UnifiedFetcher()
+                    logger.info(f"📈 [filling scanner] Syncing 1D price history for {len(sweep_targets)} target symbols before valuation/recovery...")
+                    fetcher.fetch_history_batch(sweep_targets, interval="1d", lookback_days=365)
+                    try:
+                        upload_history_bundle_to_db("1d")
+                    except Exception:
+                        pass
+                except Exception as price_err:
+                    logger.warning(f"[filling scanner] 1D price sync notice: {price_err}")
+
+            pre_recovery_ran = False
             try:
                 try:
                     from app.fundamental_pre_recovery import FundamentalPreRecoveryEngine
                 except ImportError:
                     from fundamental_pre_recovery import FundamentalPreRecoveryEngine
-                sweep_targets = target_symbols if is_targeted_run else None
                 logger.info(
                     f"🔄 [filling scanner] Starting fundamental data recovery sweep "
                     f"(targeted={is_targeted_run}, count={len(sweep_targets) if sweep_targets else 'ALL'})..."
                 )
                 pre_recovery_engine = FundamentalPreRecoveryEngine(scanner_name="FILING_WATCHER")
                 pre_recovery_engine.execute_pre_scan_sweep(target_symbols=sweep_targets)
+                pre_recovery_ran = True
                 logger.info("✅ [filling scanner] Fundamental data recovery sweep complete.")
             except Exception as pre_rec_err:
                 logger.warning(f"[filling scanner] Fundamental recovery sweep notice: {pre_rec_err}")
@@ -3532,20 +3655,60 @@ class FinancialFilingWatcher:
             ]
             snapshot_missing = not SNAPSHOT_PATH.exists()
 
-            rebuild_needed = force_rebuild or snapshot_missing or len(pending_symbols) > 0 or bool(symbol)
+            rebuild_needed = force_rebuild or snapshot_missing or len(pending_symbols) > 0 or bool(symbol) or (is_targeted_run and pre_recovery_ran)
             rebuild_ok = True
 
             if rebuild_needed:
+                rebuild_target = symbol or (sweep_targets if (is_targeted_run and sweep_targets and not pending_symbols and not force_rebuild and not snapshot_missing) else None)
                 logger.info(
                     f"🔄 [filling scanner] Triggering snapshot rebuild: "
                     f"force={force_rebuild}, snapshot_missing={snapshot_missing}, "
-                    f"pending_count={len(pending_symbols)}, symbol={symbol}"
+                    f"pending_count={len(pending_symbols)}, symbol={symbol}, targeted_recovery={is_targeted_run and pre_recovery_ran}"
                 )
-                rebuild_ok = self.invalidate_and_rebuild_snapshot(symbol=symbol, run_ctx=run_ctx)
+                rebuild_ok = self.invalidate_and_rebuild_snapshot(symbol=rebuild_target, run_ctx=run_ctx)
                 if not rebuild_ok:
                     raise RuntimeError(
                         f"Canonical snapshot rebuild failed for target={symbol or 'ALL_PENDING'}"
                     )
+
+            # 3b. Auto-restore any targeted stale stocks now that filings + 1D prices + PRE_RECOVERY + snapshot rebuild are all complete
+            if is_targeted_run and sweep_targets:
+                try:
+                    try:
+                        from app.database import (
+                            check_and_restore_stale_stock,
+                            clear_unified_stock_data_health_cache,
+                            get_unified_stock_data_health_audit,
+                        )
+                    except ImportError:
+                        from database import (
+                            check_and_restore_stale_stock,
+                            clear_unified_stock_data_health_cache,
+                            get_unified_stock_data_health_audit,
+                        )
+                    restored_count = 0
+                    for _sym in sweep_targets:
+                        try:
+                            if check_and_restore_stale_stock(
+                                symbol=_sym,
+                                source="FILING_WATCHER_SELF_HEAL",
+                                notify_admin=False,
+                                force=False,
+                                rebuild_snapshot=False,
+                                sync_raw_cache=False,
+                                clear_health_cache=False,
+                            ):
+                                restored_count += 1
+                        except Exception:
+                            pass
+                    clear_unified_stock_data_health_cache()
+                    try:
+                        get_unified_stock_data_health_audit(force_refresh=True)
+                    except Exception:
+                        pass
+                    logger.info(f"✅ [filling scanner] Post-recovery stale restoration check complete: {restored_count}/{len(sweep_targets)} restored.")
+                except Exception as rest_err:
+                    logger.warning(f"[filling scanner] Post-recovery stale restoration notice: {rest_err}")
 
             # 4. Verify canonical snapshot is on disk and valid
             if not SNAPSHOT_PATH.exists():
