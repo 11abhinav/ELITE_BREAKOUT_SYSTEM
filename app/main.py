@@ -2345,9 +2345,13 @@ def _trigger_daily_builder(force_rebuild: bool = False, trigger_type="MANUAL", s
         # Auto-onboard any newly added master-sync symbols missing from canonical_pit_rebuilt / pit_raw_filings
         def _bg_onboard_new_master_symbols():
             try:
-                from database import is_scanner_stopped, load_canonical_pit_snapshot
+                from database import is_scanner_stopped, load_canonical_pit_snapshot, restore_pit_raw_bundle_from_db
                 if is_scanner_stopped("FILING_WATCHER"):
                     return
+                try:
+                    restore_pit_raw_bundle_from_db()
+                except Exception:
+                    pass
                 from live_fundamental_scanner import ApprovedUniverseRegistry
                 approved = set(ApprovedUniverseRegistry().approved_symbols or [])
                 if not approved:
