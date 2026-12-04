@@ -6051,6 +6051,7 @@ def api_admin_trigger_filing_watcher():
             symbol_str = None
 
         stale_only = bool(req_json.get("stale_only", False) or request.args.get("stale_only") in ("true", "1"))
+        rebuild_only = bool(req_json.get("rebuild_only", False) or request.args.get("rebuild_only") in ("true", "1"))
         limit_val = req_json.get("limit") or req_json.get("max_symbols") or request.args.get("limit")
         max_syms = int(limit_val) if limit_val else None
 
@@ -6076,13 +6077,30 @@ def api_admin_trigger_filing_watcher():
 
         def _bg_run():
             try:
-                _trigger_filing_watcher(
-                    trigger_type="ADMIN_ON_DEMAND",
-                    scheduler_name="API",
-                    symbol=symbol_str,
-                    stale_only=stale_only,
-                    max_symbols=max_syms,
-                )
+                if rebuild_only:
+                    from datetime import date as _date
+                    from scripts.rebuild_pit_from_exchange import rebuild_canonical_pit_dataset
+                    try:
+                        from app.financial_data_integrity import clear_shared_snapshot_cache
+                    except ImportError:
+                        from financial_data_integrity import clear_shared_snapshot_cache
+                    target_list = [s.strip().upper() for s in symbol_str.split(",") if s.strip()] if symbol_str else None
+                    if target_list is None and stale_only:
+                        try:
+                            health_now = _compute_stock_data_health_payload(force=False)
+                            target_list = [st["symbol"] for st in health_now.get("stale_stocks", []) if st.get("symbol")]
+                        except Exception:
+                            target_list = None
+                    rebuild_canonical_pit_dataset(as_of_date=_date.today(), target_symbols=target_list)
+                    clear_shared_snapshot_cache()
+                else:
+                    _trigger_filing_watcher(
+                        trigger_type="ADMIN_ON_DEMAND",
+                        scheduler_name="API",
+                        symbol=symbol_str,
+                        stale_only=stale_only,
+                        max_symbols=max_syms,
+                    )
                 try:
                     from app.database import clear_unified_stock_data_health_cache, reconcile_and_purge_restored_cooloffs
                 except ImportError:

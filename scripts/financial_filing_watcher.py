@@ -1553,6 +1553,9 @@ class FinancialFilingWatcher:
                                 notify_admin=False,
                                 force=True,
                             )
+                        if is_targeted_symbol or _was_restored:
+                            with events_lock:
+                                pending_rebuild_syms.add(sym_u)
                         if _was_restored:
                             sync_raw_filings_cache_for_symbol(sym_u)
                     except Exception as _rst_err:
