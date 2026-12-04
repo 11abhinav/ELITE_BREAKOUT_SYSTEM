@@ -755,9 +755,27 @@ def test_skip_bse_when_nse_provides_filings(temp_watcher, monkeypatch):
     mock_record.operating_cash_flow = None
     mock_record.shares_outstanding = 1000
     mock_record.availability_date = "2026-07-15T00:00:00"
+    mock_record.filing_id = "NSE_TESTSYM_2026-06-30"
+    mock_record.broadcast_timestamp = "2026-07-15T00:00:00"
+
+    mock_annual = MagicMock()
+    mock_annual.period_end_date = "2026-03-31"
+    mock_annual.period_type = "ANNUAL"
+    mock_annual.consolidation.value = "CONSOLIDATED"
+    mock_annual.revenue = 400.0
+    mock_annual.net_profit = 40.0
+    mock_annual.ebit = 60.0
+    mock_annual.eps = 8.0
+    mock_annual.total_debt = 0.0
+    mock_annual.total_equity = 50.0
+    mock_annual.operating_cash_flow = 35.0
+    mock_annual.shares_outstanding = 1000
+    mock_annual.availability_date = "2026-05-15T00:00:00"
+    mock_annual.filing_id = "NSE_TESTSYM_2026-03-31_ANN"
+    mock_annual.broadcast_timestamp = "2026-05-15T00:00:00"
 
     mock_nse = MagicMock()
-    mock_nse.fetch_raw_financials.return_value = [mock_record]
+    mock_nse.fetch_raw_financials.return_value = [mock_annual, mock_record]
 
     mock_bse = MagicMock()
 

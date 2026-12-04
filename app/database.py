@@ -12446,6 +12446,7 @@ def get_unified_stock_data_health_audit(limit_fresh: int = 2000, force: bool = F
                         "DATA_CONFLICT_ACROSS",
                         "RECOVERY_UNAVAILABLE",
                         "INSUFFICIENT_HISTORICAL_DEPTH",
+                        "DATA_INSUFFICIENT",
                     )
                 )
                 _missing_now = _find_missing_fundamental_fields(row, friendly=False)

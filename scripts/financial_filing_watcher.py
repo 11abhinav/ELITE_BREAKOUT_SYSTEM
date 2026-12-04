@@ -2286,7 +2286,9 @@ class FinancialFilingWatcher:
                         logger.info(f"📑 [filling scanner] {sym_u}: Running Tier-3 fallback: searching official SEBI Reg 33 announcement PDFs...")
                         already_covered_periods: Set[str] = set()
                         covered_annual_periods: Set[str] = set()
-                        for it in raw_filings_list:
+                        for it in (list(raw_filings_list) + (list(_ldata) if isinstance(_ldata, list) else [])):
+                            if not isinstance(it, dict):
+                                continue
                             if it.get("revenue") is not None or it.get("net_profit") is not None:
                                 p_e = _normalize_iso_date(it.get("period_end_date") or it.get("toDate"))
                                 if p_e:
