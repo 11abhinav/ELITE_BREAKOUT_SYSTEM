@@ -943,5 +943,67 @@ def test_data_insufficient_with_6y_annuals_scopes_cutoff_to_quarterly_gap(temp_w
     assert ("2020-09-30", "CONSOLIDATED", "QUARTERLY") in keys_used
 
 
+def test_sme_half_yearly_and_bse_only_handling(temp_watcher):
+    """Verify SME half-yearly filers skip in 0ms without false 120d gap, and BSE-only skips NSE."""
+    watcher, tmpdir = temp_watcher
+    sme_sym = "KODYTECH"
+    bse_sym = "543210"
+    raw_dir = Path(tmpdir) / "pit_raw_arch"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    watcher.pit_raw_dir = raw_dir
+
+    # SME half-yearly filer: only -03-31 and -09-30 (183d apart), evaluated on Q3 date (2026-01-15 -> target 2025-09-30)
+    sme_filings = [
+        {"period_end_date": "2023-03-31", "statement_type": "ANNUAL", "revenue": 40, "net_profit": 4, "total_debt": 1, "total_equity": 15},
+        {"period_end_date": "2023-09-30", "statement_type": "HALF_YEARLY", "revenue": 25, "net_profit": 2},
+        {"period_end_date": "2024-03-31", "statement_type": "ANNUAL", "revenue": 50, "net_profit": 5, "total_debt": 1, "total_equity": 20},
+        {"period_end_date": "2024-09-30", "statement_type": "HALF_YEARLY", "revenue": 30, "net_profit": 3},
+        {"period_end_date": "2025-03-31", "statement_type": "ANNUAL", "revenue": 60, "net_profit": 6, "total_debt": 1, "total_equity": 25},
+        {"period_end_date": "2025-09-30", "statement_type": "HALF_YEARLY", "revenue": 35, "net_profit": 4},
+    ]
+    (raw_dir / f"{sme_sym}.json").write_text(json.dumps(sme_filings))
+
+    watcher.approved_symbols = [sme_sym, bse_sym]
+    nse_called_for = []
+    bse_called_for = []
+
+    class MockNSE:
+        def fetch_raw_financials(self, symbol, **kwargs):
+            nse_called_for.append(symbol)
+            return []
+        def discover_filings(self, symbol):
+            return []
+
+    class MockBSE:
+        def resolve_bse_scrip_code(self, symbol):
+            bse_called_for.append(symbol)
+            return symbol
+        def fetch_raw_financials(self, symbol):
+            return []
+        def discover_filings(self, symbol):
+            return []
+
+    with patch.object(watcher, "pit_raw_dir", raw_dir):
+        with patch("pandas.read_parquet") as mock_read:
+            mock_read.return_value = pd.DataFrame([
+                {
+                    "symbol": sme_sym, "latest_annual_period": "2025-03-31", "pit_freshness_status": "VALID",
+                    "listing_age_years": 2.5,
+                    "sales_cagr_5y": None, "current_ev_ebitda": 15.0, "debt_to_equity": 0.1, "roce_5y_avg": 20.0,
+                    "provenance_status": "CERTIFIED", "is_bfsi": False, "is_structural_ineligible": True, "filing_gap_detected": False
+                }
+            ])
+            with patch("app.data_providers.nse_xbrl_provider.NseXbrlProvider", return_value=MockNSE()):
+                with patch("app.data_providers.bse_corporate_provider.BseCorporateProvider", return_value=MockBSE()):
+                    with patch.object(watcher, "invalidate_and_rebuild_snapshot"):
+                        with patch("app.database.upload_pit_raw_bundle_to_db"):
+                            with patch("app.database.update_scanner_run_progress"):
+                                watcher.poll_exchange_filings(target_symbols=[sme_sym, bse_sym], as_of_date=date(2026, 1, 15), max_workers=1)
+
+    assert sme_sym not in nse_called_for, f"SME half-yearly filer should skip in 0ms, but NSE was called: {nse_called_for}"
+    assert bse_sym not in nse_called_for, f"BSE-only symbol should skip NSE, but NSE was called: {nse_called_for}"
+    assert bse_sym in bse_called_for, f"BSE-only symbol should poll BSE: {bse_called_for}"
+
+
 
 

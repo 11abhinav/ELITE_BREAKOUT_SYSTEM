@@ -2342,6 +2342,34 @@ def _trigger_daily_builder(force_rebuild: bool = False, trigger_type="MANUAL", s
         t_vc = threading.Thread(target=_bg_rebuild_valuation, name="PITValuationRebuilder", daemon=True)
         t_vc.start()
 
+        # Auto-onboard any newly added master-sync symbols missing from canonical_pit_rebuilt / pit_raw_filings
+        def _bg_onboard_new_master_symbols():
+            try:
+                from database import is_scanner_stopped, load_canonical_pit_snapshot
+                if is_scanner_stopped("FILING_WATCHER"):
+                    return
+                from live_fundamental_scanner import ApprovedUniverseRegistry
+                approved = set(ApprovedUniverseRegistry().approved_symbols or [])
+                if not approved:
+                    return
+                snap_df = load_canonical_pit_snapshot(allow_gateway=False)
+                snap_syms = set(snap_df["symbol"].astype(str).str.strip().str.upper()) if (snap_df is not None and not snap_df.empty and "symbol" in snap_df.columns) else set()
+                raw_dir = os.path.join(DATA_DIR, "pit_raw_filings")
+                raw_syms = {f[:-5].upper() for f in os.listdir(raw_dir) if f.endswith(".json")} if os.path.isdir(raw_dir) else set()
+                new_syms = sorted((approved - snap_syms) | (approved - raw_syms))
+                if new_syms:
+                    logger.info(f"🆕 [DAILY_BUILDER -> FILING_WATCHER] Onboarding {len(new_syms)} new master-sync symbol(s): {new_syms[:10]}...")
+                    _trigger_filing_watcher(
+                        trigger_type="MASTER_SYNC_ONBOARD",
+                        scheduler_name="DAILY_BUILDER",
+                        symbol=",".join(new_syms),
+                    )
+            except Exception as _onb_err:
+                logger.debug(f"[DAILY_BUILDER] New-symbol filing onboarding note: {_onb_err}")
+
+        t_onb = threading.Thread(target=_bg_onboard_new_master_symbols, name="MasterSyncFilingOnboarder", daemon=True)
+        t_onb.start()
+
     except Exception as exc:
         if run_ctx:
             complete_scanner_execution_run(run_ctx, exception=exc)

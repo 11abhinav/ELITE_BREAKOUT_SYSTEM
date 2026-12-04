@@ -262,22 +262,22 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
         except Exception:
             pass
 
-    # [RULE 67 CHANGE-RATIONALE: Check data/earliest_dates.json if 1D parquet is absent or inconclusive]
-    if listing_age_years is None:
-        try:
-            e_dates_path = os.path.join(BASE_DIR, "data", "earliest_dates.json")
-            if os.path.exists(e_dates_path):
-                if not hasattr(compute_canonical_symbol_row, "_earliest_dates_cache"):
-                    with open(e_dates_path, "r", encoding="utf-8") as _ef:
-                        compute_canonical_symbol_row._earliest_dates_cache = json.load(_ef)
-                e_map = compute_canonical_symbol_row._earliest_dates_cache
-                if sym_u in e_map and e_map[sym_u] not in ("UNKNOWN", None):
-                    st_dt = pd.to_datetime(e_map[sym_u]).tz_localize(None).date()
-                    listing_age_years = round((as_of - st_dt).days / 365.25, 2)
-                    if listing_age_years < 5.0:
-                        is_structural_ineligible = True
-        except Exception:
-            pass
+    # [RULE 67 CHANGE-RATIONALE: Check data/earliest_dates.json and take max age so 1Y delta 1D parquets don't mask old listings]
+    try:
+        e_dates_path = os.path.join(BASE_DIR, "data", "earliest_dates.json")
+        if os.path.exists(e_dates_path):
+            if not hasattr(compute_canonical_symbol_row, "_earliest_dates_cache"):
+                with open(e_dates_path, "r", encoding="utf-8") as _ef:
+                    compute_canonical_symbol_row._earliest_dates_cache = json.load(_ef)
+            e_map = compute_canonical_symbol_row._earliest_dates_cache
+            if sym_u in e_map and e_map[sym_u] not in ("UNKNOWN", None):
+                st_dt = pd.to_datetime(e_map[sym_u]).tz_localize(None).date()
+                e_age = round((as_of - st_dt).days / 365.25, 2)
+                if listing_age_years is None or e_age > listing_age_years:
+                    listing_age_years = e_age
+                    is_structural_ineligible = (listing_age_years < 5.0)
+    except Exception:
+        pass
 
     # Dynamic company-specific FY-end month resolution (e.g. Month 12 for ABB India)
     months = [int(str(f.get("period_end_date"))[5:7]) for f in pit_eligible_annual if f.get("period_end_date") and len(str(f.get("period_end_date"))) >= 7]

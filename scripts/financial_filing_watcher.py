@@ -70,6 +70,7 @@ try:
         validate_share_count,
         reconcile_nse_bse_fact,
         classify_statement_type,
+        is_half_yearly_filer,
     )
 except ImportError:
     from financial_data_integrity import (
@@ -83,6 +84,7 @@ except ImportError:
         validate_share_count,
         reconcile_nse_bse_fact,
         classify_statement_type,
+        is_half_yearly_filer,
     )
 
 try:
@@ -1274,7 +1276,12 @@ class FinancialFilingWatcher:
                             download_history_bundle_from_db("1d")
                         except Exception:
                             pass
-                    UnifiedFetcher().fetch_history_batch(batch_syms, interval="1d", lookback_days=365)
+                    _missing_1d = [
+                        s for s in batch_syms
+                        if not (BASE_DIR / "data" / "history" / "1d" / f"{s}.parquet").exists()
+                    ]
+                    _lb_days = 1825 if _missing_1d else 365
+                    UnifiedFetcher().fetch_history_batch(batch_syms, interval="1d", lookback_days=_lb_days)
                     if upload_history_bundle_to_db:
                         try:
                             upload_history_bundle_to_db("1d")
@@ -1431,7 +1438,17 @@ class FinancialFilingWatcher:
                 already_bootstrapped = bool(prev_sym_state.get("bootstrap_completed", False))
 
                 # ── DYNAMIC ABSOLUTE 0ms FAST PATH: LATEST CONCLUDED QUARTER ALREADY IN LOCAL ──
-                latest_concluded_qtr = _run_latest_concluded_qtr  # cached once per run to avoid 861 recomputations
+                sym_is_half_yearly = is_half_yearly_filer(sym_u, _ldata)
+                if sym_is_half_yearly:
+                    _ref_d = as_of_date or date.today()
+                    if _ref_d.month >= 10:
+                        latest_concluded_qtr = f"{_ref_d.year}-09-30"
+                    elif _ref_d.month >= 4:
+                        latest_concluded_qtr = f"{_ref_d.year}-03-31"
+                    else:
+                        latest_concluded_qtr = f"{_ref_d.year - 1}-09-30"
+                else:
+                    latest_concluded_qtr = _run_latest_concluded_qtr  # cached once per run to avoid 861 recomputations
                 def _has_metric_fact(val: Any) -> bool:
                     if val is None:
                         return False
@@ -1583,17 +1600,18 @@ class FinancialFilingWatcher:
                     has_tail_annual_gap = True
                     tail_gap_reason = f"Latest annual FY {max(annual_years) if annual_years else 'NONE'} is older than expected completed FY {expected_completed_annual_yr}"
 
-                # 3. Intermediate Quarterly Gap Detection in Trailing 24 Months (>120 days between consecutive quarters)
+                # 3. Intermediate Quarterly Gap Detection in Trailing 24 Months (>120d standard, >210d SME half-yearly)
                 has_quarterly_gap = False
                 quarterly_gap_reason = None
                 quarterly_gap_start = None
+                _max_q_gap_days = 210 if sym_is_half_yearly else 120
                 if quarterly_periods:
                     recent_qs = sorted([p for p in quarterly_periods if p >= "2024-01-01"])
                     for qi in range(len(recent_qs) - 1):
                         try:
                             d1 = datetime.strptime(recent_qs[qi], "%Y-%m-%d").date()
                             d2 = datetime.strptime(recent_qs[qi + 1], "%Y-%m-%d").date()
-                            if (d2 - d1).days > 120:
+                            if (d2 - d1).days > _max_q_gap_days:
                                 has_quarterly_gap = True
                                 quarterly_gap_start = recent_qs[qi]
                                 quarterly_gap_reason = f"Missing intermediate quarter between {recent_qs[qi]} and {recent_qs[qi+1]} ({(d2 - d1).days}d gap)"
@@ -2109,8 +2127,10 @@ class FinancialFilingWatcher:
                 # 1. Poll NSE XBRL / Corporate Results (Primary Source) - if direct sweep did not ingest facts
                 # [RULE 67 CHANGE-RATIONALE]: Preserve in-memory _sweep_announcements_cache when market_sweep_ok
                 # so discover_filings avoids redundant legacy www.nseindia.com HTTP timeouts when sweep already holds disclosures.
+                is_bse_only = sym_u.endswith(".BO") or str(sym_u).isdigit()
                 should_poll_nse_legacy = bool(
                     nse_prov
+                    and not is_bse_only
                     and not direct_sweep_success
                     and (needs_bootstrap or not has_latest_concluded_quarter or not market_sweep_ok or is_targeted_symbol)
                 )
