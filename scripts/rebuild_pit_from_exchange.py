@@ -336,19 +336,26 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
     eps_val = latest_f.get("eps")
     shares_raw = latest_f.get("shares_outstanding")
 
-    # If latest filing lacks shares and cannot derive from net_profit/eps, check prior valid filings point-in-time
-    if (shares_raw is None or pd.isna(shares_raw)) and (net_profit_val is None or eps_val is None or eps_val == 0):
-        for prev_f in reversed(pit_eligible_annual or filings):
+    # If latest filing lacks shares and cannot derive from net_profit/eps, check prior PIT-eligible annual & quarterly filings
+    def _same_nonzero_sign(np_v, eps_v) -> bool:
+        try:
+            if np_v is None or eps_v is None or pd.isna(np_v) or pd.isna(eps_v):
+                return False
+            np_f, eps_f = float(np_v), float(eps_v)
+            return (np_f > 0 and eps_f > 0) or (np_f < 0 and eps_f < 0)
+        except Exception:
+            return False
+
+    if (shares_raw is None or pd.isna(shares_raw)) and not _same_nonzero_sign(net_profit_val, eps_val):
+        _pit_share_candidates = list(reversed(pit_eligible_annual)) + list(reversed(pit_eligible_quarterly))
+        for prev_f in _pit_share_candidates:
             prev_sh = prev_f.get("shares_outstanding")
             if prev_sh is not None and not pd.isna(prev_sh) and float(prev_sh) > 0:
                 shares_raw = prev_sh
                 break
             prev_np = prev_f.get("net_profit")
             prev_eps = prev_f.get("eps")
-            if (
-                prev_np is not None and not pd.isna(prev_np) and float(prev_np) > 0
-                and prev_eps is not None and not pd.isna(prev_eps) and float(prev_eps) > 0
-            ):
+            if _same_nonzero_sign(prev_np, prev_eps):
                 from app.financial_data_integrity import MIN_SHARES_M, MAX_SHARES_M
                 derived_sh = (float(prev_np) * 10.0) / float(prev_eps)
                 if MIN_SHARES_M <= derived_sh <= MAX_SHARES_M:

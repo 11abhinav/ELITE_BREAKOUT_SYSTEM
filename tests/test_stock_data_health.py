@@ -283,4 +283,50 @@ def test_find_missing_fundamental_fields_eligibility_and_aliases():
     assert "share_dilution_3y" not in _find_missing_fundamental_fields(r8_fallback_periods)
 
 
+def test_derive_shares_same_sign_loss_and_quarterly_pit_fallback(tmp_path, monkeypatch):
+    """Verify loss-year same-sign EPS derivation and PIT quarterly fallback in rebuild_pit_from_exchange."""
+    import json
+    from datetime import date
+    from app.financial_data_integrity import derive_and_validate_shares, DataStatus
+    import scripts.rebuild_pit_from_exchange as rpe
+
+    # 1. Same-sign negative net_profit and eps should derive valid positive shares
+    res_loss = derive_and_validate_shares("TESTLOSS", net_profit_cr=-50.0, eps=-5.0, shares_outstanding_raw=None)
+    assert res_loss.status == DataStatus.VALID
+    assert res_loss.shares_millions == pytest.approx(100.0, rel=1e-3)
+
+    # 2. When annuals lack shares_outstanding and eps, fallback must check PIT-eligible quarterly filings
+    filings = [
+        {
+            "period_end_date": "2025-03-31",
+            "statement_type": "ANNUAL",
+            "filing_date": "2025-05-20",
+            "revenue": 500.0,
+            "net_profit": 40.0,
+            "operating_profit": 60.0,
+            "total_debt": 10.0,
+            "total_equity": 200.0,
+            "shares_outstanding": None,
+            "eps": None,
+        },
+        {
+            "period_end_date": "2025-09-30",
+            "statement_type": "QUARTERLY",
+            "filing_date": "2025-11-10",
+            "revenue": 140.0,
+            "net_profit": 12.0,
+            "eps": 2.0,
+            "shares_outstanding": None,
+        },
+    ]
+    raw_dir = tmp_path / "data" / "pit_raw_filings"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    raw_file = raw_dir / "TESTQSH.json"
+    raw_file.write_text(json.dumps(filings), encoding="utf-8")
+    monkeypatch.setattr(rpe, "BASE_DIR", str(tmp_path))
+
+    row = rpe.compute_canonical_symbol_row("TESTQSH", date(2026, 12, 4))
+    assert row["shares_outstanding_m"] == pytest.approx(60.0, rel=1e-3)
+
+
 

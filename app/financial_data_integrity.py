@@ -1452,8 +1452,7 @@ def derive_and_validate_shares(
         and not (isinstance(net_profit_cr, float) and math.isnan(net_profit_cr))
         and not (isinstance(eps, float) and math.isnan(eps))
         and eps != 0
-        and net_profit_cr > 0
-        and eps > 0
+        and ((net_profit_cr > 0 and eps > 0) or (net_profit_cr < 0 and eps < 0))
     ):
         # Basic EPS = Net Profit (Cr) × 1e7 / Shares
         # ⟹ Shares (absolute) = Net Profit (Cr) × 1e7 / EPS
