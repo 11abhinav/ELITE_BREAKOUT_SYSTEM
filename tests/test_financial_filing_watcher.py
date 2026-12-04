@@ -466,7 +466,9 @@ def test_quarterly_gap_triggers_bootstrap(temp_watcher, monkeypatch):
                 with patch("app.data_providers.bse_corporate_provider.BseCorporateProvider", return_value=None):
                     watcher.poll_exchange_filings(target_symbols=[sym], max_workers=1)
 
-    assert get_historical_cutoff_date() in requested_cutoffs, f"Expected {get_historical_cutoff_date()} cutoff due to quarterly gap, got {requested_cutoffs}"
+    assert requested_cutoffs and requested_cutoffs[0] == "2024-03-31", (
+        f"Expected scoped gap cutoff '2024-03-31' due to quarterly gap, got {requested_cutoffs}"
+    )
 
 
 def test_missing_canonical_metrics_triggers_bootstrap(temp_watcher, monkeypatch):
@@ -855,6 +857,43 @@ def test_nse_xbrl_skip_keys_avoids_redownload_of_half_year_and_standalone():
 
     # Only the genuinely missing 2025-06-30 Q1 XBRL should be downloaded
     mock_dl.assert_called_once_with("https://example.com/missing_q1.xml")
+
+
+def test_old_reind_y_filing_skipped_when_in_skip_keys():
+    """Verify >2Y old reInd='Y' revisions already in skip_keys are not re-downloaded."""
+    from app.data_providers.nse_xbrl_provider import NseXbrlProvider
+
+    prov = NseXbrlProvider()
+    filings = [
+        {
+            "symbol": "AARTIIND",
+            "fromDate": "01-Apr-2022",
+            "toDate": "31-Mar-2023",
+            "period": "Annual",
+            "consolidated": "Consolidated",
+            "reInd": "Y",
+            "xbrl": "https://example.com/old_rev.xml",
+            "broadCastDate": "20-May-2023 12:00:00",
+        },
+        {
+            "symbol": "AARTIIND",
+            "fromDate": "01-Apr-2025",
+            "toDate": "30-Jun-2025",
+            "period": "Quarterly",
+            "consolidated": "Consolidated",
+            "reInd": "N",
+            "xbrl": "https://example.com/new_q1.xml",
+            "broadCastDate": "10-Aug-2025 12:00:00",
+        },
+    ]
+    skip_keys = {("2023-03-31", "CONSOLIDATED", "ANNUAL")}
+
+    with patch.object(prov, "discover_filings", return_value=filings), \
+         patch.object(prov, "deduplicate_and_filter_filings", return_value=filings), \
+         patch.object(prov, "download_xbrl_file", return_value=None) as mock_dl:
+        prov.fetch_raw_financials("AARTIIND", min_period_end_date="2020-01-01", skip_keys=skip_keys)
+
+    mock_dl.assert_called_once_with("https://example.com/new_q1.xml")
 
 
 

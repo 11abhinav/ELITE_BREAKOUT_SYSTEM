@@ -1585,6 +1585,7 @@ class FinancialFilingWatcher:
                 # 3. Intermediate Quarterly Gap Detection in Trailing 24 Months (>120 days between consecutive quarters)
                 has_quarterly_gap = False
                 quarterly_gap_reason = None
+                quarterly_gap_start = None
                 if quarterly_periods:
                     recent_qs = sorted([p for p in quarterly_periods if p >= "2024-01-01"])
                     for qi in range(len(recent_qs) - 1):
@@ -1593,6 +1594,7 @@ class FinancialFilingWatcher:
                             d2 = datetime.strptime(recent_qs[qi + 1], "%Y-%m-%d").date()
                             if (d2 - d1).days > 120:
                                 has_quarterly_gap = True
+                                quarterly_gap_start = recent_qs[qi]
                                 quarterly_gap_reason = f"Missing intermediate quarter between {recent_qs[qi]} and {recent_qs[qi+1]} ({(d2 - d1).days}d gap)"
                                 break
                         except Exception:
@@ -1920,7 +1922,31 @@ class FinancialFilingWatcher:
                     )
 
                 if needs_bootstrap:
-                    min_cutoff = get_historical_cutoff_date(as_of_date)
+                    needs_full_history = bool(
+                        force_backfill
+                        or has_corrupt_or_empty_raw
+                        or len(sorted_annual_years) == 0
+                        or has_intermediate_gap
+                        or (depth_reason is not None)
+                        or has_missing_canonical_metrics
+                        or snap_gap_flag
+                        or snap_row is None
+                        or (freshness not in ("FRESH", "VALID"))
+                    )
+                    if needs_full_history:
+                        min_cutoff = get_historical_cutoff_date(as_of_date)
+                    elif has_tail_annual_gap or has_missing_bs_facts:
+                        _ann_anchor = str(latest_annual_rec.get("period_end_date") or "")[:10] if latest_annual_rec else ""
+                        if _ann_anchor:
+                            min_cutoff = _ann_anchor
+                        elif annual_years:
+                            min_cutoff = f"{max(annual_years)}-01-01"
+                        else:
+                            min_cutoff = get_historical_cutoff_date(as_of_date)
+                    elif has_quarterly_gap and quarterly_gap_start:
+                        min_cutoff = quarterly_gap_start
+                    else:
+                        min_cutoff = get_historical_cutoff_date(as_of_date)
                     reason_desc = (
                         intermediate_gap_reason
                         or tail_gap_reason

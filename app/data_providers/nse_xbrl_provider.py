@@ -1815,7 +1815,8 @@ class NseXbrlProvider:
                 continue
 
             re_ind = str(f.get("reInd") or "N")
-            if skip_keys and to_d and re_ind.upper() != "Y":
+            _cutoff_2y = (date.today() - timedelta(days=730)).isoformat()
+            if skip_keys and to_d and (re_ind.upper() != "Y" or to_d < _cutoff_2y):
                 _b_str = "STANDALONE" if ("standalone" in str(f.get("consolidated", "")).lower() or "non-consolidated" in str(f.get("consolidated", "")).lower()) else "CONSOLIDATED"
                 _from_d = _parse_date_to_iso(f.get("fromDate"))
                 _p_str = _period_type(f, to_d, _from_d)
