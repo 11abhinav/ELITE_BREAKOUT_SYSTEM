@@ -804,6 +804,16 @@ def test_nse_xbrl_skip_keys_avoids_redownload_of_half_year_and_standalone():
         },
         {
             "symbol": "ETHOSLTD",
+            "fromDate": "01-Apr-2023",
+            "toDate": "31-Dec-2023",
+            "period": "Nine Months",
+            "consolidated": "Standalone",
+            "reInd": "N",
+            "xbrl": "https://example.com/9m_sa.xml",
+            "broadCastDate": "10-Feb-2024 12:00:00",
+        },
+        {
+            "symbol": "ETHOSLTD",
             "fromDate": "01-Apr-2025",
             "toDate": "30-Jun-2025",
             "period": "Quarterly",
@@ -817,6 +827,7 @@ def test_nse_xbrl_skip_keys_avoids_redownload_of_half_year_and_standalone():
     skip_keys = {
         ("2024-09-30", "CONSOLIDATED", "HALF_YEARLY"),
         ("2024-03-31", "STANDALONE", "ANNUAL"),
+        ("2023-12-31", "STANDALONE", "HALF_YEAR"),
     }
 
     with patch.object(prov, "discover_filings", return_value=filings), \

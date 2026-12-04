@@ -2106,10 +2106,20 @@ class FinancialFilingWatcher:
                                 str(_lr.get("consolidation") or ""),
                                 str(_lr.get("statement_type") or ""),
                             ]).upper()
-                            _l_bas = "STANDALONE" if ("STANDALONE" in _basis_raw or "NON-CONSOLIDATED" in _basis_raw) else "CONSOLIDATED"
-                            _existing_valid_keys.add((_lp, _l_bas, _l_cls))
-                            if _l_cls == "HALF_YEARLY":
-                                _existing_valid_keys.add((_lp, _l_bas, "HALF_YEAR"))
+                            if "STANDALONE" in _basis_raw or "NON-CONSOLIDATED" in _basis_raw:
+                                _bas_list = ("STANDALONE",)
+                            elif "CONSOLIDATED" in _basis_raw:
+                                # Consolidated is already complete for this period; skip redundant Standalone too
+                                _bas_list = ("CONSOLIDATED", "STANDALONE")
+                            else:
+                                # Legacy records with basis=None cover the period for both bases
+                                _bas_list = ("CONSOLIDATED", "STANDALONE")
+                            _cls_list = [_l_cls]
+                            if _l_cls in ("HALF_YEARLY", "NINE_MONTHS"):
+                                _cls_list.append("HALF_YEAR")
+                            for _b_item in _bas_list:
+                                for _c_item in _cls_list:
+                                    _existing_valid_keys.add((_lp, _b_item, _c_item))
                         try:
                             nse_records = nse_prov.fetch_raw_financials(sym_u, min_period_end_date=min_cutoff, skip_keys=_existing_valid_keys or None)
                         except TypeError:
