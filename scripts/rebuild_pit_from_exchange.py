@@ -329,6 +329,20 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
         fy_end_month=fy_end_month,
         latest_quarterly_period=latest_quarterly,
     )
+    if (
+        latest_period is None
+        and latest_quarterly is not None
+        and (listing_age_years is None or listing_age_years < 1.5)
+    ):
+        _q_fresh = check_pit_freshness(
+            sym_u,
+            latest_quarterly,
+            scan_date=as_of,
+            fy_end_month=fy_end_month,
+            latest_quarterly_period=latest_quarterly,
+        )
+        if _q_fresh.ok:
+            freshness = _q_fresh
 
     # Gap Detection (C2): Check for gaps in the 5Y evaluation window (and record full history gaps)
     gaps_full = detect_annual_fiscal_gaps(pit_eligible_annual) if len(pit_eligible_annual) >= 2 else []

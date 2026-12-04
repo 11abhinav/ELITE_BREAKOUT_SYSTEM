@@ -383,6 +383,7 @@ def test_rebuild_quarterly_only_ipo_and_dilution_quarterly_enrichment(tmp_path, 
     assert ipo_row["roce"] == pytest.approx(20.0)
     assert ipo_row["debt_to_equity"] == pytest.approx(0.1)
     assert ipo_row["shares_outstanding_m"] == pytest.approx(100.0)
+    assert ipo_row["pit_freshness_status"] == "VALID"
 
     # 2. Old stock where 2023-03-31 and 2026-03-31 annuals lack shares/eps, but Q4 quarterlies have them,
     #    and 5Y cumulative PAT <= 0 -> cfo_pat_5y_non_positive_den=True
