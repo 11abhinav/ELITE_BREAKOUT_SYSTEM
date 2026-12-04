@@ -776,5 +776,57 @@ def test_skip_bse_when_nse_provides_filings(temp_watcher, monkeypatch):
     assert mock_bse.discover_filings.call_count == 0
 
 
+def test_nse_xbrl_skip_keys_avoids_redownload_of_half_year_and_standalone():
+    """Verify HALF_YEARLY/HALF_YEAR and STANDALONE filings are skipped via skip_keys without re-downloading."""
+    from app.data_providers.nse_xbrl_provider import NseXbrlProvider
+
+    prov = NseXbrlProvider()
+    filings = [
+        {
+            "symbol": "ETHOSLTD",
+            "fromDate": "01-Apr-2024",
+            "toDate": "30-Sep-2024",
+            "period": "Half-Yearly",
+            "consolidated": "Consolidated",
+            "reInd": "N",
+            "xbrl": "https://example.com/hy.xml",
+            "broadCastDate": "10-Nov-2024 12:00:00",
+        },
+        {
+            "symbol": "ETHOSLTD",
+            "fromDate": "01-Apr-2023",
+            "toDate": "31-Mar-2024",
+            "period": "Annual",
+            "consolidated": "Standalone",
+            "reInd": "N",
+            "xbrl": "https://example.com/sa_annual.xml",
+            "broadCastDate": "20-May-2024 12:00:00",
+        },
+        {
+            "symbol": "ETHOSLTD",
+            "fromDate": "01-Apr-2025",
+            "toDate": "30-Jun-2025",
+            "period": "Quarterly",
+            "consolidated": "Consolidated",
+            "reInd": "N",
+            "xbrl": "https://example.com/missing_q1.xml",
+            "broadCastDate": "10-Aug-2025 12:00:00",
+        },
+    ]
+
+    skip_keys = {
+        ("2024-09-30", "CONSOLIDATED", "HALF_YEARLY"),
+        ("2024-03-31", "STANDALONE", "ANNUAL"),
+    }
+
+    with patch.object(prov, "discover_filings", return_value=filings), \
+         patch.object(prov, "deduplicate_and_filter_filings", return_value=filings), \
+         patch.object(prov, "download_xbrl_file", return_value=None) as mock_dl:
+        prov.fetch_raw_financials("ETHOSLTD", min_period_end_date="2020-01-01", skip_keys=skip_keys)
+
+    # Only the genuinely missing 2025-06-30 Q1 XBRL should be downloaded
+    mock_dl.assert_called_once_with("https://example.com/missing_q1.xml")
+
+
 
 

@@ -2088,8 +2088,15 @@ class FinancialFilingWatcher:
                             _l_cls = classify_statement_type(str(_lr.get("statement_type") or _lr.get("period") or ""), period_end_date=_lp)
                             if _l_cls == "ANNUAL" and not is_bfsi and _lr.get("total_debt") is None and _lr.get("total_equity") is None:
                                 continue
-                            _l_bas = "STANDALONE" if "STANDALONE" in str(_lr.get("basis") or "").upper() else "CONSOLIDATED"
+                            _basis_raw = " ".join([
+                                str(_lr.get("basis") or ""),
+                                str(_lr.get("consolidation") or ""),
+                                str(_lr.get("statement_type") or ""),
+                            ]).upper()
+                            _l_bas = "STANDALONE" if ("STANDALONE" in _basis_raw or "NON-CONSOLIDATED" in _basis_raw) else "CONSOLIDATED"
                             _existing_valid_keys.add((_lp, _l_bas, _l_cls))
+                            if _l_cls == "HALF_YEARLY":
+                                _existing_valid_keys.add((_lp, _l_bas, "HALF_YEAR"))
                         try:
                             nse_records = nse_prov.fetch_raw_financials(sym_u, min_period_end_date=min_cutoff, skip_keys=_existing_valid_keys or None)
                         except TypeError:
