@@ -201,7 +201,9 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
                             st_type = str(it.get("statement_type") or it.get("period_type") or it.get("period") or "").upper()
                             src = str(it.get("source") or "").upper()
                             st = classify_statement_type(st_type, period_end_date=p_end)
-                            if st != "ANNUAL" and ("AUDITED" in src or "ANNUAL" in src) and not any(k in st_type for k in ("HALF", "H1", "H2", "6M", "Q1", "Q2", "Q3", "QUARTER")) and not p_end.endswith(("-06-30", "-09-30")):
+                            if st == "ANNUAL" and p_end.endswith("-06-30"):
+                                st = "QUARTERLY"
+                            elif st != "ANNUAL" and ("AUDITED" in src or "ANNUAL" in src) and not any(k in st_type for k in ("HALF", "H1", "H2", "6M", "Q1", "Q2", "Q3", "QUARTER")) and not p_end.endswith(("-06-30", "-09-30")):
                                 st = "ANNUAL"
                             elif st != "ANNUAL" and p_end.endswith("-03-31") and not any(k in st_type for k in ("HALF", "H1", "H2", "6M", "Q1", "Q2", "Q3", "QUARTER")) and (it.get("revenue") is not None or it.get("net_profit") is not None):
                                 st = "ANNUAL"
@@ -811,6 +813,23 @@ def rebuild_canonical_pit_dataset(
         is_delta = False
 
     total_symbols = len(symbols_to_process)
+    # Pre-warm _PRICE_1D_CACHE via get_live_prices for symbols missing 1D parquet files
+    missing_1d_syms = [
+        s for s in symbols_to_process
+        if s not in _PRICE_1D_CACHE and not os.path.exists(os.path.join(BASE_DIR, "data", "history", "1d", f"{s}.parquet"))
+    ]
+    if missing_1d_syms:
+        try:
+            try:
+                from app.market_data import get_live_prices
+            except ImportError:
+                from market_data import get_live_prices
+            live_px_map = get_live_prices(missing_1d_syms) or {}
+            for _s_px, _v_px in live_px_map.items():
+                if _v_px is not None and float(_v_px) > 0:
+                    _PRICE_1D_CACHE[str(_s_px).strip().upper()] = float(_v_px)
+        except Exception:
+            pass
     logger.info(
         f"🚀 [filling scanner] [CANONICAL_PIT_REBUILD] Target: {total_symbols} equities as of {as_of.isoformat()} "
         f"(delta_mode={is_delta}) -> {out_file}"

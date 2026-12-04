@@ -438,5 +438,28 @@ def test_pdf_fallback_does_not_abort_before_annual_pdf(monkeypatch):
     assert any(r.period_end_date == "2026-03-31" and r.period_type == "ANNUAL" for r in recs)
 
 
+def test_q1_june30_mislabeled_annual_is_downgraded_to_quarterly(tmp_path, monkeypatch):
+    """Mislabeled -06-30 ANNUAL records must be downgraded to QUARTERLY so FY-end stays -03-31."""
+    import json
+    from datetime import date
+    import scripts.rebuild_pit_from_exchange as rpe
+
+    monkeypatch.setattr(rpe, "BASE_DIR", str(tmp_path))
+    raw_dir = tmp_path / "data" / "pit_raw_filings"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    filings = [
+        {"period_end_date": "2023-03-31", "statement_type": "ANNUAL", "filing_date": "2023-05-20", "revenue": 100.0, "net_profit": 10.0, "shares_outstanding": 20.0},
+        {"period_end_date": "2024-03-31", "statement_type": "ANNUAL", "filing_date": "2024-05-20", "revenue": 110.0, "net_profit": 12.0, "shares_outstanding": 20.0},
+        {"period_end_date": "2025-03-31", "statement_type": "ANNUAL", "filing_date": "2025-05-20", "revenue": 120.0, "net_profit": 14.0, "shares_outstanding": 20.0},
+        {"period_end_date": "2026-03-31", "statement_type": "ANNUAL", "filing_date": "2026-05-20", "revenue": 130.0, "net_profit": 16.0, "shares_outstanding": 20.0, "total_debt": 5.0, "total_equity": 100.0},
+        {"period_end_date": "2026-06-30", "statement_type": "ANNUAL", "filing_date": "2026-08-10", "revenue": 35.0, "net_profit": 4.0, "shares_outstanding": 20.0},
+    ]
+    (raw_dir / "TESTQ1.json").write_text(json.dumps(filings), encoding="utf-8")
+    row = rpe.compute_canonical_symbol_row("TESTQ1", date(2026, 12, 4))
+    assert row["latest_annual_period"] == "2026-03-31"
+    assert row["share_dilution_3y"] == pytest.approx(0.0)
+
+
+
 
 
