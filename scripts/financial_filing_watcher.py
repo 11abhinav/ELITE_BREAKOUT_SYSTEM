@@ -1556,6 +1556,7 @@ class FinancialFilingWatcher:
                 sorted_annual_years = sorted([y for y in annual_years if y >= min_gap_check_year])
                 has_intermediate_gap = False
                 intermediate_gap_reason = None
+                missing_years: List[int] = []
                 for i in range(len(sorted_annual_years) - 1):
                     gap = sorted_annual_years[i + 1] - sorted_annual_years[i]
                     if gap > 1:
@@ -1929,9 +1930,8 @@ class FinancialFilingWatcher:
                         or has_intermediate_gap
                         or (depth_reason is not None)
                         or has_missing_canonical_metrics
-                        or snap_gap_flag
                         or snap_row is None
-                        or (freshness not in ("FRESH", "VALID"))
+                        or (freshness not in ("FRESH", "VALID") and len(sorted_annual_years) < 6)
                     )
                     if needs_full_history:
                         min_cutoff = get_historical_cutoff_date(as_of_date)
@@ -2118,13 +2118,19 @@ class FinancialFilingWatcher:
                         if hasattr(nse_prov, "_discovered_cache") and (needs_bootstrap or not has_latest_concluded_quarter):
                             nse_prov._discovered_cache.pop(sym_u, None)
                         _existing_valid_keys = set()
+                        _old_qtr_cutoff = (as_of - timedelta(days=730)).strftime("%Y-%m-%d")
                         for _lr in _ldata:
                             if not isinstance(_lr, dict):
                                 continue
                             _lp = _normalize_iso_date(str(_lr.get("period_end_date") or _lr.get("date") or ""))
-                            if not _lp or (_lr.get("revenue") is None and _lr.get("net_profit") is None):
+                            if not _lp:
                                 continue
                             _l_cls = classify_statement_type(str(_lr.get("statement_type") or _lr.get("period") or ""), period_end_date=_lp)
+                            _has_rev_pat = (_lr.get("revenue") is not None or _lr.get("net_profit") is not None)
+                            if not _has_rev_pat:
+                                # Skip re-downloading >2Y old non-annual periods already recorded on disk
+                                if _l_cls == "ANNUAL" or _lp >= _old_qtr_cutoff:
+                                    continue
                             if _l_cls == "ANNUAL" and not is_bfsi and _lr.get("total_debt") is None and _lr.get("total_equity") is None:
                                 continue
                             _basis_raw = " ".join([

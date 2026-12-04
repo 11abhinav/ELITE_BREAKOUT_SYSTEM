@@ -896,5 +896,52 @@ def test_old_reind_y_filing_skipped_when_in_skip_keys():
     mock_dl.assert_called_once_with("https://example.com/new_q1.xml")
 
 
+def test_data_insufficient_with_6y_annuals_scopes_cutoff_to_quarterly_gap(temp_watcher):
+    """Verify DATA_INSUFFICIENT snapshot with >=6 annuals and a 2025 quarterly gap scopes cutoff to 2025-03-31."""
+    watcher, tmpdir = temp_watcher
+    sym = "TEST_SCOPED_Q"
+    raw_dir = Path(tmpdir) / "pit_raw_scoped"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    watcher.pit_raw_dir = raw_dir
+
+    filings = [
+        {"period_end_date": f"{y}-03-31", "statement_type": "ANNUAL", "revenue": 100, "net_profit": 10, "total_debt": 5, "total_equity": 50}
+        for y in range(2020, 2027)
+    ]
+    # Include an old >2Y quarterly record with null rev/pat (should still be in skip_keys)
+    filings.append({"period_end_date": "2020-09-30", "statement_type": "QUARTERLY", "revenue": None, "net_profit": None})
+    for qp in ("2024-06-30", "2024-09-30", "2024-12-31", "2025-03-31", "2025-09-30"):
+        filings.append({"period_end_date": qp, "statement_type": "QUARTERLY", "revenue": 30, "net_profit": 3})
+
+    with open(raw_dir / f"{sym}.json", "w") as f:
+        json.dump(filings, f)
+
+    watcher.approved_symbols = [sym]
+    captured = []
+
+    class MockNSE:
+        def fetch_raw_financials(self, symbol, min_period_end_date=None, skip_keys=None, **kwargs):
+            captured.append((min_period_end_date, skip_keys or set()))
+            return []
+        def discover_filings(self, symbol):
+            return []
+
+    with patch.object(watcher, "pit_raw_dir", raw_dir):
+        with patch("pandas.read_parquet") as mock_read:
+            mock_read.return_value = pd.DataFrame([{
+                "symbol": sym, "latest_annual_period": "2026-03-31", "pit_freshness_status": "DATA_INSUFFICIENT",
+                "sales_cagr_5y": 12.0, "current_ev_ebitda": 15.0, "debt_to_equity": 0.2, "roce_5y_avg": 18.0,
+                "provenance_status": "PARTIAL", "is_bfsi": False, "is_structural_ineligible": False, "filing_gap_detected": True
+            }])
+            with patch("app.data_providers.nse_xbrl_provider.NseXbrlProvider", return_value=MockNSE()):
+                with patch("app.data_providers.bse_corporate_provider.BseCorporateProvider", return_value=None):
+                    watcher.poll_exchange_filings(target_symbols=[sym], as_of_date=date(2026, 12, 4), max_workers=1)
+
+    assert captured, "Expected NSE fetch call"
+    cutoff_used, keys_used = captured[0]
+    assert cutoff_used == "2025-03-31", f"Expected scoped cutoff '2025-03-31', got {cutoff_used}"
+    assert ("2020-09-30", "CONSOLIDATED", "QUARTERLY") in keys_used
+
+
 
 
