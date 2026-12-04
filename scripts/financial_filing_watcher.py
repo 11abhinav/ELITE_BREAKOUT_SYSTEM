@@ -2598,8 +2598,9 @@ class FinancialFilingWatcher:
                         if curr_has_facts and not prev_has_facts:
                             by_statement[k] = it
 
-                # Evaluate all distinct statements through detect_filing_changes
+                # Evaluate all distinct statements through detect_filing_changes, then batch-merge once per symbol
                 sym_new_events = 0
+                pending_merges: List[Tuple[Dict[str, Any], str, str, str]] = []
                 for (period_end, st_type, basis), item in by_statement.items():
                     fid = str(item.get("seqNumber") or item.get("filing_id") or f"{sym_u}_{period_end}_{st_type}_v1")
                     # [RULE 67 CHANGE-RATIONALE: Immutable deterministic timestamp prevents volatile payload hash mutation across daily runs]
@@ -2621,16 +2622,7 @@ class FinancialFilingWatcher:
                     event = self.detect_filing_changes(sym_u, meta_incoming, raw_bytes, run_id=run_ctx.run_id if run_ctx else None, defer_state_save=True)
                     if event.event_type != FilingEventType.NO_CHANGE:
                         sym_new_events += 1
-                        with self._state_lock:
-                            self._merge_into_pit_raw_filings(
-                                sym_u,
-                                item,
-                                period_end,
-                                st_type,
-                                basis,
-                                defer_db_sync=True,
-                                defer_state_save=True,
-                            )
+                        pending_merges.append((item, period_end, st_type, basis))
                         with events_lock:
                             discovered_events.append(event.to_dict())
                         rev_str = f"₹{item.get('revenue')} Cr" if item.get('revenue') is not None else "N/A"
@@ -2638,8 +2630,16 @@ class FinancialFilingWatcher:
                         logger.info(
                             f"✨ [filling scanner] {sym_u}: Fetched new disclosure for {period_end} ({basis} {st_type}) | "
                             f"Revenue = {rev_str} | PAT = {pat_str} | Source: {item.get('source', item.get('exchange', 'NSE'))} | "
-                            f"Saved to local raw cache data/pit_raw/{sym_u}.json & queued for DB sync"
+                            f"Queued for batch cache persist"
                         )
+
+                if pending_merges:
+                    self._merge_batch_into_pit_raw_filings(
+                        sym_u,
+                        pending_merges,
+                        defer_db_sync=True,
+                        defer_state_save=True,
+                    )
 
                 # 1. Remove per-symbol serialized rebuild; rebuild happens once per batch at completion / threshold.
                 if sym_new_events > 0:
@@ -3003,25 +3003,21 @@ class FinancialFilingWatcher:
 
         return discovered_events
 
-    def _merge_into_pit_raw_filings(
+    def _merge_batch_into_pit_raw_filings(
         self,
         symbol: str,
-        new_item: Dict[str, Any],
-        period_end: str,
-        statement_type: str,
-        basis: str,
+        entries: List[Tuple[Dict[str, Any], str, str, str]],
         defer_db_sync: bool = False,
         defer_state_save: bool = False,
     ) -> None:
         """
-        Merges an exchange-discovered filing into the canonical data/pit_raw_filings/<SYM>.json
-        cache, updating or appending the period while maintaining historical records.
+        Batch-merges multiple exchange-discovered filings for a single symbol into
+        data/pit_raw_filings/<SYM>.json and exchange_financials/<SYM>/raw/ in ONE
+        disk read/write cycle (without holding self._state_lock across file I/O).
         """
-        sym_u = symbol.strip().upper()
-        norm_period_end = _normalize_iso_date(period_end)
-        if not norm_period_end or norm_period_end < "2015-01-01":
-            logger.debug(f"[WATCHER] Cannot merge filing with invalid period_end '{period_end}' for {sym_u}")
+        if not entries:
             return
+        sym_u = symbol.strip().upper()
         raw_dir = getattr(self, "pit_raw_dir", None) or (BASE_DIR / "data" / "pit_raw_filings")
         raw_dir.mkdir(parents=True, exist_ok=True)
         raw_path = raw_dir / f"{sym_u}.json"
@@ -3036,84 +3032,95 @@ class FinancialFilingWatcher:
             except Exception:
                 existing_list = []
 
-        # Find if this period, statement_type and basis already exists
-        matched_idx = None
+        idx_by_key: Dict[Tuple[str, str, str], int] = {}
         for i, row in enumerate(existing_list):
+            if not isinstance(row, dict):
+                continue
             r_period = _normalize_iso_date(row.get("period_end_date") or row.get("period_end") or row.get("date"))
             r_type = str(row.get("statement_type") or "").upper()
             r_basis = str(row.get("basis") or ("STANDALONE" if "standalone" in str(row.get("source", "")).lower() else "CONSOLIDATED")).upper()
-            if r_period and r_period == norm_period_end and r_type == statement_type and r_basis == basis:
-                matched_idx = i
-                break
+            if r_period:
+                idx_by_key[(r_period, r_type, r_basis)] = i
 
-        # Map facts
-        rev = new_item.get("revenue") or new_item.get("revenueFromOperations") or new_item.get("totalIncome") or new_item.get("revenue_cr")
-        pat = new_item.get("net_profit") or new_item.get("netProfitLossForPeriod") or new_item.get("profitBeforeTax") or new_item.get("netProfit") or new_item.get("pat") or new_item.get("pat_cr")
-        op_prof = new_item.get("operating_profit") or new_item.get("ebit") or new_item.get("operatingProfit")
-        eps = new_item.get("eps") or new_item.get("basicEps")
-        shares = new_item.get("shares_outstanding")
-        debt = new_item.get("total_debt") or new_item.get("debt")
-        equity = new_item.get("total_equity") or new_item.get("equity")
-        ocf = new_item.get("operating_cash_flow") or new_item.get("ocf")
+        latest_norm_p: Optional[str] = None
+        any_written = False
+        for new_item, period_end, statement_type, basis in entries:
+            norm_period_end = _normalize_iso_date(period_end)
+            if not norm_period_end or norm_period_end < "2015-01-01":
+                continue
 
-        record_entry = {
-            "symbol": sym_u,
-            "period_end_date": norm_period_end,
-            "statement_type": statement_type,
-            "basis": basis,
-            "revenue": float(rev) if rev is not None else None,
-            "net_profit": float(pat) if pat is not None else None,
-            "operating_profit": float(op_prof) if op_prof is not None else None,
-            "eps": float(eps) if eps is not None else None,
-            "total_debt": float(debt) if debt is not None else None,
-            "total_equity": float(equity) if equity is not None else None,
-            "operating_cash_flow": float(ocf) if ocf is not None else None,
-            "shares_outstanding": float(shares) if shares is not None else None,
-            # [RULE 67 CHANGE-RATIONALE: Immutable fallback to norm_period_end rather than volatile today's date]
-            "filing_date": _normalize_iso_date(new_item.get("filingDate") or new_item.get("filing_date")) or norm_period_end,
-            "broadcast_timestamp": new_item.get("broadCastDate") or new_item.get("broadcast_timestamp"),
-            "exchange": new_item.get("exchange", "NSE"),
-            "filing_id": new_item.get("seqNumber") or new_item.get("filing_id"),
-        }
+            rev = new_item.get("revenue") or new_item.get("revenueFromOperations") or new_item.get("totalIncome") or new_item.get("revenue_cr")
+            pat = new_item.get("net_profit") or new_item.get("netProfitLossForPeriod") or new_item.get("profitBeforeTax") or new_item.get("netProfit") or new_item.get("pat") or new_item.get("pat_cr")
+            op_prof = new_item.get("operating_profit") or new_item.get("ebit") or new_item.get("operatingProfit")
+            eps = new_item.get("eps") or new_item.get("basicEps")
+            shares = new_item.get("shares_outstanding")
+            debt = new_item.get("total_debt") or new_item.get("debt")
+            equity = new_item.get("total_equity") or new_item.get("equity")
+            ocf = new_item.get("operating_cash_flow") or new_item.get("ocf")
 
-        # Keep existing metrics if new item has None, update with incoming non-null facts
-        if matched_idx is not None:
-            old = existing_list[matched_idx]
-            merged = dict(old)
-            for k, v in record_entry.items():
-                if v is not None or k not in merged:
-                    merged[k] = v
-            merged["period_end_date"] = norm_period_end
-            existing_list[matched_idx] = merged
-        else:
-            # Strictly do not create a new period entry if all financial metrics are None (e.g. unparsed announcements)
-            has_financial_facts = any(
-                v is not None for v in (rev, pat, op_prof, eps, debt, equity, ocf, shares)
-            )
-            if not has_financial_facts:
-                logger.debug(f"[WATCHER] Skipping announcement with zero financial facts for {sym_u} ({norm_period_end})")
-                return
-            existing_list.append(record_entry)
+            record_entry = {
+                "symbol": sym_u,
+                "period_end_date": norm_period_end,
+                "statement_type": statement_type,
+                "basis": basis,
+                "revenue": float(rev) if rev is not None else None,
+                "net_profit": float(pat) if pat is not None else None,
+                "operating_profit": float(op_prof) if op_prof is not None else None,
+                "eps": float(eps) if eps is not None else None,
+                "total_debt": float(debt) if debt is not None else None,
+                "total_equity": float(equity) if equity is not None else None,
+                "operating_cash_flow": float(ocf) if ocf is not None else None,
+                "shares_outstanding": float(shares) if shares is not None else None,
+                "filing_date": _normalize_iso_date(new_item.get("filingDate") or new_item.get("filing_date")) or norm_period_end,
+                "broadcast_timestamp": new_item.get("broadCastDate") or new_item.get("broadcast_timestamp"),
+                "exchange": new_item.get("exchange", "NSE"),
+                "filing_id": new_item.get("seqNumber") or new_item.get("filing_id"),
+            }
 
-        # Sort chronologically
+            k = (norm_period_end, statement_type, basis)
+            matched_idx = idx_by_key.get(k)
+            if matched_idx is not None:
+                old = existing_list[matched_idx]
+                merged = dict(old)
+                for mk, mv in record_entry.items():
+                    if mv is not None or mk not in merged:
+                        merged[mk] = mv
+                merged["period_end_date"] = norm_period_end
+                existing_list[matched_idx] = merged
+                any_written = True
+            else:
+                has_financial_facts = any(v is not None for v in (rev, pat, op_prof, eps, debt, equity, ocf, shares))
+                if not has_financial_facts:
+                    continue
+                idx_by_key[k] = len(existing_list)
+                existing_list.append(record_entry)
+                any_written = True
+
+            if latest_norm_p is None or norm_period_end > latest_norm_p:
+                latest_norm_p = norm_period_end
+
+        if not any_written:
+            return
+
         existing_list.sort(key=lambda x: str(_normalize_iso_date(x.get("period_end_date")) or str(x.get("period_end_date", ""))))
 
-        tmp_path = f"{raw_path}.tmp.{os.getpid()}"
+        tmp_path = f"{raw_path}.tmp.{os.getpid()}.{threading.get_ident()}"
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(existing_list, f, indent=2)
         os.replace(tmp_path, raw_path)
-        logger.info(f"💾 [filling scanner] Successfully persisted fresh filing for {sym_u} ({norm_period_end} {statement_type}) to {raw_path}.")
+        logger.info(f"💾 [filling scanner] Batch-persisted {len(entries)} filing(s) for {sym_u} (latest={latest_norm_p}) to {raw_path}.")
 
-        # Invariant: Immediately register newly ingested period in persistent state so restarts never re-poll
         try:
             with self._state_lock:
                 from zoneinfo import ZoneInfo
                 now_ist_str = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
                 if sym_u not in self.state:
-                    self.state[sym_u] = {}
+                    self.state[sym_u] = {"filings": {}}
+                elif "filings" not in self.state[sym_u]:
+                    self.state[sym_u]["filings"] = {}
                 prev_dt = self.state[sym_u].get("latest_filing_date")
-                if not prev_dt or not _normalize_iso_date(prev_dt) or norm_period_end > prev_dt:
-                    self.state[sym_u]["latest_filing_date"] = norm_period_end
+                if latest_norm_p and (not prev_dt or not _normalize_iso_date(prev_dt) or latest_norm_p > prev_dt):
+                    self.state[sym_u]["latest_filing_date"] = latest_norm_p
                 self.state[sym_u]["last_polled_at"] = now_ist_str
                 self.state[sym_u]["bootstrap_completed"] = True
                 if not defer_state_save:
@@ -3121,7 +3128,6 @@ class FinancialFilingWatcher:
         except Exception as _st_err:
             logger.debug(f"[filling scanner] State update note for {sym_u}: {_st_err}")
 
-        # Also persist & merge into data/exchange_financials/<sym_u>/raw/<sym_u>_filings_v1.payload.json and update sha256
         try:
             exch_raw_dir = BASE_DIR / "data" / "exchange_financials" / sym_u / "raw"
             exch_raw_dir.mkdir(parents=True, exist_ok=True)
@@ -3146,12 +3152,11 @@ class FinancialFilingWatcher:
                 p_map[pk] = item
 
             merged_payload = sorted(list(p_map.values()), key=lambda x: str(_normalize_iso_date(x.get("period_end_date")) or ""))
-            tmp_payload = f"{payload_f}.tmp.{os.getpid()}"
+            tmp_payload = f"{payload_f}.tmp.{os.getpid()}.{threading.get_ident()}"
             with open(tmp_payload, "w", encoding="utf-8") as pf:
                 json.dump(merged_payload, pf, indent=2)
             os.replace(tmp_payload, payload_f)
 
-            import hashlib
             with open(payload_f, "rb") as pf:
                 payload_sha = hashlib.sha256(pf.read()).hexdigest()
             with open(sha_f, "w", encoding="utf-8") as sf:
@@ -3159,7 +3164,6 @@ class FinancialFilingWatcher:
         except Exception as _sync_err:
             logger.debug(f"[filling scanner] Exchange payload sync note for {sym_u}: {_sync_err}")
 
-        # Standalone callers (not batched via poll_exchange_filings) sync DB & cool-off once outside heavy lock loops
         if not defer_db_sync:
             try:
                 try:
@@ -3179,7 +3183,7 @@ class FinancialFilingWatcher:
                     check_and_restore_stale_stock(
                         symbol=sym_u,
                         source="EXCHANGE_FILING_WATCHER_INGESTED",
-                        period_end=norm_period_end,
+                        period_end=latest_norm_p,
                         notify_admin=True,
                         force=True,
                         rebuild_snapshot=True,
@@ -3190,13 +3194,34 @@ class FinancialFilingWatcher:
                     check_and_restore_stale_stock(
                         symbol=sym_u,
                         source="EXCHANGE_FILING_WATCHER_INGESTED",
-                        period_end=norm_period_end,
+                        period_end=latest_norm_p,
                         notify_admin=True,
                         force=True,
                     )
                 clear_unified_stock_data_health_cache()
             except Exception as _sync_err:
                 logger.debug(f"[filling scanner] Immediate sync error for {sym_u}: {_sync_err}")
+
+    def _merge_into_pit_raw_filings(
+        self,
+        symbol: str,
+        new_item: Dict[str, Any],
+        period_end: str,
+        statement_type: str,
+        basis: str,
+        defer_db_sync: bool = False,
+        defer_state_save: bool = False,
+    ) -> None:
+        """
+        Merges an exchange-discovered filing into the canonical data/pit_raw_filings/<SYM>.json
+        cache, updating or appending the period while maintaining historical records.
+        """
+        self._merge_batch_into_pit_raw_filings(
+            symbol=symbol,
+            entries=[(new_item, period_end, statement_type, basis)],
+            defer_db_sync=defer_db_sync,
+            defer_state_save=defer_state_save,
+        )
 
     # -------------------------------------------------------------------------
     # 5. CORPORATE FILINGS AUDIT & FINDINGS DISCOVERY

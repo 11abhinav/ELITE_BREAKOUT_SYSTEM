@@ -1005,5 +1005,43 @@ def test_sme_half_yearly_and_bse_only_handling(temp_watcher):
     assert bse_sym in bse_called_for, f"BSE-only symbol should poll BSE: {bse_called_for}"
 
 
+def test_merge_batch_into_pit_raw_filings_single_pass(temp_watcher):
+    """Verify _merge_batch_into_pit_raw_filings persists 25 filings in one pass preserving facts."""
+    watcher, tmpdir = temp_watcher
+    raw_dir = Path(tmpdir) / "pit_raw_batch"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    watcher.pit_raw_dir = raw_dir
+
+    # Seed one existing record with total_debt=42.0 that incoming partial update lacks
+    (raw_dir / "BATCHSYM.json").write_text(json.dumps([
+        {
+            "symbol": "BATCHSYM",
+            "period_end_date": "2024-03-31",
+            "statement_type": "ANNUAL",
+            "basis": "CONSOLIDATED",
+            "revenue": 100.0,
+            "net_profit": 10.0,
+            "total_debt": 42.0,
+            "total_equity": 80.0,
+        }
+    ]))
+
+    entries = [
+        ({"revenue": 110.0, "net_profit": 12.0, "total_debt": None}, "2024-03-31", "ANNUAL", "CONSOLIDATED")
+    ]
+    for y in range(2020, 2026):
+        for m in ("06-30", "09-30", "12-31", "03-31"):
+            entries.append(({"revenue": 25.0, "net_profit": 3.0}, f"{y}-{m}", "QUARTERLY", "CONSOLIDATED"))
+
+    watcher._merge_batch_into_pit_raw_filings("BATCHSYM", entries, defer_db_sync=True, defer_state_save=True)
+
+    saved = json.loads((raw_dir / "BATCHSYM.json").read_text())
+    assert len(saved) == 25
+    ann_2024 = [r for r in saved if r["period_end_date"] == "2024-03-31" and r["statement_type"] == "ANNUAL"][0]
+    assert ann_2024["revenue"] == 110.0
+    assert ann_2024["total_debt"] == 42.0
+    assert watcher.state["BATCHSYM"]["latest_filing_date"] == "2025-12-31"
+
+
 
 
