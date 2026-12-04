@@ -3520,9 +3520,13 @@ class FinancialFilingWatcher:
         if stale_only:
             try:
                 try:
-                    from app.database import get_unified_stock_data_health_audit
+                    from app.database import get_unified_stock_data_health_audit, restore_pit_raw_bundle_from_db
                 except ImportError:
-                    from database import get_unified_stock_data_health_audit
+                    from database import get_unified_stock_data_health_audit, restore_pit_raw_bundle_from_db
+                try:
+                    restore_pit_raw_bundle_from_db()
+                except Exception:
+                    pass
                 stale_list, _ = get_unified_stock_data_health_audit(force=True)
                 raw_stale_symbols = [str(s.get("symbol", "")).strip().upper() for s in stale_list if s.get("symbol")]
 

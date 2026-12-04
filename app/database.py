@@ -12232,6 +12232,10 @@ def get_unified_stock_data_health_audit(limit_fresh: int = 2000, force: bool = F
                 return stale_cached, fresh_cached[:limit_fresh]
 
     _t_s0 = time.perf_counter()
+    try:
+        restore_pit_raw_bundle_from_db()
+    except Exception:
+        pass
     sec_master = _get_bse_security_master()
     _t_s1 = time.perf_counter()
     raw_cache = _get_parsed_raw_filings_cache()
