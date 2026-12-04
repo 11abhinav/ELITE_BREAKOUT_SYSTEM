@@ -95,6 +95,41 @@ logger = logging.getLogger("filling scanner")
 # Global caches for fast thread-safe lookup
 _VALUATION_MEDIANS_CACHE: Dict[str, Dict[str, Any]] = {}
 _PRICE_1D_CACHE: Dict[str, float] = {}
+_SECTOR_META_CACHE: Dict[str, str] = {}
+
+
+def _load_sector_meta_cache():
+    global _SECTOR_META_CACHE
+    if _SECTOR_META_CACHE:
+        return
+    m_v2 = os.path.join(BASE_DIR, "data", "daily_builder_master_v2.parquet")
+    if os.path.exists(m_v2):
+        try:
+            df_m = pd.read_parquet(m_v2)
+            for r in df_m.to_dict("records"):
+                s = str(r.get("symbol") or "").strip().upper()
+                if s:
+                    parts = [str(r.get(c) or "") for c in ("industry", "sector", "macro_sector", "company_name") if r.get(c)]
+                    if parts:
+                        _SECTOR_META_CACHE[s] = " ".join(parts)
+        except Exception:
+            pass
+    u_json = os.path.join(BASE_DIR, "data", "nse_bse_master_universe.json")
+    if os.path.exists(u_json):
+        try:
+            with open(u_json, "r", encoding="utf-8") as f:
+                ud = json.load(f)
+            items = ud.values() if isinstance(ud, dict) else (ud if isinstance(ud, list) else [])
+            for r in items:
+                if not isinstance(r, dict):
+                    continue
+                s = str(r.get("symbol") or "").strip().upper()
+                if s and s not in _SECTOR_META_CACHE:
+                    parts = [str(r.get(c) or "") for c in ("industry", "sector", "company_name", "name") if r.get(c)]
+                    if parts:
+                        _SECTOR_META_CACHE[s] = " ".join(parts)
+        except Exception:
+            pass
 
 def _load_valuation_medians_cache():
     global _VALUATION_MEDIANS_CACHE
@@ -609,6 +644,9 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
     is_filed_shares = shares_res.ok and shares_source in ("FILED_EXCHANGE_DATA", "FILED_UNIT_SCALED")
 
     ind_str = str(latest_f.get("industry") or latest_f.get("sector") or val_meta.get("industry") or val_meta.get("sector") or "")
+    if not ind_str.strip():
+        _load_sector_meta_cache()
+        ind_str = _SECTOR_META_CACHE.get(sym_u, "")
     is_bfsi = QualityCompounderValueV2Scanner.is_financial_sector(ind_str, sym_u)
     if is_bfsi:
         is_certified = (

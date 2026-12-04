@@ -2434,8 +2434,11 @@ class FinancialFilingWatcher:
                                 except Exception:
                                     p_cand = None
 
+                            _ann_fy_suffixes = ("-12-31",) if (snap_row is not None and snap_row.get("fy_end_month") == 12) else ("-03-31", "-12-31") if (snap_row is None or not snap_row.get("fy_end_month")) else ("-03-31",)
                             if p_cand:
-                                needs_annual_for_fy = p_cand.endswith(("-03-31", "-12-31")) and (p_cand not in covered_annual_periods)
+                                needs_annual_for_fy = p_cand.endswith(_ann_fy_suffixes) and (p_cand not in covered_annual_periods)
+                                if has_latest_concluded_quarter and needs_recent_annual_fallback and not needs_annual_for_fy:
+                                    continue
                                 if not needs_annual_for_fy:
                                     if p_cand in already_covered_periods:
                                         continue
@@ -2444,6 +2447,10 @@ class FinancialFilingWatcher:
                                 if min_cutoff and p_cand < min_cutoff:
                                     continue
                                 ann["period_end_date"] = p_cand
+                            elif has_latest_concluded_quarter and needs_recent_annual_fallback:
+                                _d_low = f"{ann.get('desc', '')} {ann.get('attchmntText', '')}".lower()
+                                if "annual" not in _d_low and "audited" not in _d_low:
+                                    continue
                             uncovered_pdf_anns.append(ann)
 
                         if uncovered_pdf_anns:
