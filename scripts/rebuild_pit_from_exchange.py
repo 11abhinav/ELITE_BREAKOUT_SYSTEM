@@ -690,7 +690,7 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
         "sales_cagr_5y": sales_cagr_res.cagr if sales_cagr_res.ok else (-999.0 if (sales_cagr_res.reason and "CAGR_BASE_NON_POSITIVE" in sales_cagr_res.reason) else None),
         "pat_cagr_5y": pat_cagr_res.cagr if pat_cagr_res.ok else (-999.0 if (pat_cagr_res.reason and "CAGR_BASE_NON_POSITIVE" in pat_cagr_res.reason) else None),
         "pat_base_year_loss": bool(pat_cagr_res.reason and "CAGR_BASE_NON_POSITIVE" in str(pat_cagr_res.reason)),
-        "cfo_pat_5y_ratio": round(cfo_pat_5y, 2) if cfo_pat_5y is not None else None,
+        "cfo_pat_5y_ratio": round(cfo_pat_5y, 2) if cfo_pat_5y is not None else (-999.0 if cfo_pat_5y_non_positive_den else None),
         "cfo_pat_5y_non_positive_den": cfo_pat_5y_non_positive_den,
         "debt_to_equity": de_ratio,
         "share_dilution_3y": dilution_val,
@@ -762,7 +762,14 @@ def rebuild_canonical_pit_dataset(
             symbols_to_process = sorted(list(dict.fromkeys(symbols_to_process)))
         is_delta = os.path.exists(out_file) and len(symbols_to_process) < len(approved_set)
     else:
-        symbols_to_process = sorted(list(approved_set))
+        full_universe = set(approved_set)
+        if os.path.exists(out_file):
+            try:
+                _ex_syms = pd.read_parquet(out_file, columns=["symbol"])["symbol"].dropna().astype(str).str.strip().str.upper().tolist()
+                full_universe.update(s for s in _ex_syms if s)
+            except Exception:
+                pass
+        symbols_to_process = sorted(list(full_universe))
         is_delta = False
 
     total_symbols = len(symbols_to_process)

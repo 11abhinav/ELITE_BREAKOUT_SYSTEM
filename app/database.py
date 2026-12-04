@@ -12004,8 +12004,13 @@ def _is_symbol_restored_or_exempt(sym: str, snap_item: Optional[Dict[str, Any]],
     if is_base_year_loss:
         return True
 
-    l_age = float(_snap.get("listing_age_years") or 99.0)
-    ann_c = int(_snap.get("annual_filing_count") or _snap.get("annual_count") or _snap.get("filings_count") or 99)
+    l_age = _safe_listing_age(_snap)
+    _raw_ann_c = _snap.get("annual_filing_count")
+    if _raw_ann_c is None or pd.isna(_raw_ann_c):
+        _raw_ann_c = _snap.get("annual_count")
+    if _raw_ann_c is None or pd.isna(_raw_ann_c):
+        _raw_ann_c = _snap.get("filings_count")
+    ann_c = int(float(_raw_ann_c)) if (_raw_ann_c is not None and not pd.isna(_raw_ann_c)) else 99
 
     # 2. Share Dilution 3Y (listing age < 3.0Y, < 4 annual filings, or metric present)
     if "share_dilution_3y" in r_low or "dilution" in r_low:
@@ -12066,7 +12071,12 @@ def _is_symbol_restored_or_exempt(sym: str, snap_item: Optional[Dict[str, Any]],
     # 8. Debt / CFO-PAT restoration
     if ("debt" in r_low or "d_e" in r_low) and has_de:
         return True
-    if "cfo_pat" in r_low and has_cfo_pat:
+    _cfo_non_pos = bool(_snap.get("cfo_pat_5y_non_positive_den", False)) or (
+        _snap.get("cfo_pat_5y_ratio") is not None
+        and not pd.isna(_snap.get("cfo_pat_5y_ratio"))
+        and float(_snap.get("cfo_pat_5y_ratio")) == -999.0
+    )
+    if "cfo_pat" in r_low and (has_cfo_pat or _cfo_non_pos):
         return True
 
     # 9. Historical filings depth, gaps, and unparsed XBRL restoration

@@ -398,7 +398,7 @@ def test_rebuild_quarterly_only_ipo_and_dilution_quarterly_enrichment(tmp_path, 
     (raw_dir / "OLDDIL.json").write_text(json.dumps(old_filings), encoding="utf-8")
     old_row = rpe.compute_canonical_symbol_row("OLDDIL", date(2026, 12, 4))
     assert old_row["share_dilution_3y"] == pytest.approx(10.0, rel=1e-3)
-    assert old_row["cfo_pat_5y_ratio"] is None
+    assert old_row["cfo_pat_5y_ratio"] == -999.0
     assert old_row["cfo_pat_5y_non_positive_den"] is True
 
 
