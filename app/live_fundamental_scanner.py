@@ -4840,6 +4840,9 @@ class QualityCompounderValueV2Scanner:
         pit_records_map = {str(r['symbol']).strip().upper(): r for r in pit_df.to_dict(orient="records")}
 
         for sym in universe_symbols:
+            if exec_run_ctx and getattr(exec_run_ctx, "is_stopped", False):
+                logger.warning(f"🛑 [SCANNER: {self.strategy_id}] Watchdog stop signal received at {total_scanned}/{len(universe_symbols)} — aborting loop cleanly to release global_scanner_lock.")
+                break
             total_scanned += 1
             if total_scanned % 25 == 0 or total_scanned == len(universe_symbols):
                 if exec_run_ctx and getattr(exec_run_ctx, "run_id", None):
@@ -7885,6 +7888,9 @@ class QualityValueRecoveryScanner:
                     provider_failure_count = 0
 
                     for sym in approved_univ:
+                        if exec_run_ctx and getattr(exec_run_ctx, "is_stopped", False):
+                            logger.warning(f"🛑 [SCANNER: {self.strategy_id}] Watchdog stop signal received at {evaluated_count}/{len(approved_univ)} — aborting loop cleanly to release global_scanner_lock.")
+                            break
                         row = pit_records_map.get(sym)
                         if not row:
                             data_missing_count += 1

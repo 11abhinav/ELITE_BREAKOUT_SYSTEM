@@ -2865,6 +2865,7 @@ class ExchangePdfParser:
 
         sorted_announcements = sorted(announcements, key=_score_ann, reverse=True)
         downloaded_pdf_count = 0
+        download_failed_count = 0
 
         for ann in sorted_announcements:
             if not isinstance(ann, dict):
@@ -2879,6 +2880,8 @@ class ExchangePdfParser:
                 break
 
             att_file = str(ann.get("attchmntFile") or ann.get("attachmentUrl") or "").strip()
+            if att_file.startswith("/"):
+                att_file = f"https://nsearchives.nseindia.com{att_file}"
             att_lower = att_file.lower()
             if not (".pdf" in att_lower or "annpdfopen" in att_lower):
                 continue
@@ -2918,6 +2921,7 @@ class ExchangePdfParser:
 
             pdf_bytes = self.download_pdf(att_file, announcement_metadata=ann)
             if not pdf_bytes:
+                download_failed_count += 1
                 # Record attempted URL even when fetch fails so Step 3 doesn't immediately re-attempt the same dead URL
                 self.last_attempted_urls[sym_u].append(att_file)
                 record_extraction_failure_rca(
@@ -2981,7 +2985,7 @@ class ExchangePdfParser:
 
         if pdf_records:
             clear_extraction_failure_rca(sym_u)
-        elif downloaded_pdf_count == 0:
+        elif downloaded_pdf_count == 0 and download_failed_count == 0:
             record_extraction_failure_rca(
                 sym_u,
                 "PDF_NOT_FOUND",

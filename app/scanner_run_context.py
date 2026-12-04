@@ -35,7 +35,7 @@ SCANNER_MAX_EXECUTION_SECONDS = {
     "DAILY_BUILDER": 14400,           # 240 min (4 hours)
     "TECHNICAL": 14400,               # 240 min (4 hours)
     "FUNDAMENTAL": 14400,             # 240 min (4 hours)
-    "QUALITY_COMPOUNDER": 14400,      # 240 min (4 hours)
+    "QUALITY_COMPOUNDER": 21600,      # 360 min (6 hours)
     "QUALITY_VALUE_RECOVERY": 21600,  # 360 min (6 hours)
     "Wealth Engine": 21600,           # 360 min (6 hours)
     "REVERSAL": 14400,                # 240 min (4 hours)

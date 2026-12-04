@@ -407,10 +407,11 @@ class DataAvailabilityAuditor:
         parser_error = trace.get("parser_error")
         http_ok = trace.get("http_status") == 200 or raw_records > 0 or trace.get("nse_raw_count", 0) > 0 or trace.get("bse_raw_count", 0) > 0
 
-        # Scenario: Provider returned HTTP 200 & raw records, but 0 usable fields were extracted
+        # Scenario: Provider returned HTTP 200 & raw records, AND explicitly reported 0 usable fields extracted
+        # (Do NOT treat usable_fields is None as 0 — callers that don't populate usable_fields leave it None.)
         is_parser_failure = (
             parser_error is not None
-            or (http_ok and raw_records > 0 and (usable_fields == 0 or usable_fields is None) and not provider_omitted_statement)
+            or (http_ok and raw_records > 0 and usable_fields is not None and usable_fields == 0 and not provider_omitted_statement)
             or (trace.get("nse_parser_status") == "PARSER_OR_FIELD_MAPPING_FAILURE")
             or (trace.get("bse_status") == "BSE_PARSE_FAILURE")
         )
@@ -425,11 +426,19 @@ class DataAvailabilityAuditor:
             or (upstox == "ISIN_UNRESOLVED")
         )
 
+        _ind_upper = str(trace.get("industry") or trace.get("sector") or "").upper()
+        _bfsi_kw = any(k in _ind_upper for k in ("BANK", "FINANCIAL", "FINANCE", "INSURANCE", "NBFC", "LENDING"))
+        if not _bfsi_kw:
+            try:
+                from app.fundamental_forward_tracker import is_financial_sector as _fft_is_fin
+                _bfsi_kw = bool(_fft_is_fin(_ind_upper))
+            except Exception:
+                pass
         is_bank_or_financial = bool(
-            symbol.upper() in {"HDFCBANK", "ICICIBANK", "SBIN", "KOTAKBANK", "AXISBANK", "YESBANK", "PNB", "BANKBARODA", "INDUSINDBK", "CANBK", "IDFCFIRSTB", "FEDERALBNK"}
-            or trace.get("is_bank")
-            or "BANK" in str(trace.get("industry") or "").upper()
-            or "FINANCIAL" in str(trace.get("industry") or "").upper()
+            trace.get("is_bank")
+            or trace.get("is_bfsi")
+            or trace.get("is_financial")
+            or _bfsi_kw
         )
         bse_st = trace.get("bse_status") or bse
         nse_status_val = trace.get("nse_status")
@@ -444,7 +453,7 @@ class DataAvailabilityAuditor:
             or "ERROR" in str(upstox)
         )
 
-        if is_bank_or_financial and fld in ("roce_5y", "ROCE", "debt_to_equity", "debt", "sales_cagr_5y"):
+        if is_bank_or_financial and fld in ("roce_5y", "ROCE", "debt_to_equity", "debt", "sales_cagr_5y", "cfo_pat_5y", "current_ev_ebitda"):
             cls = AvailabilityClassification.STRUCTURALLY_UNSUPPORTED
             action = f"STRUCTURALLY_NOT_APPLICABLE_FOR_FINANCIAL_INSTITUTION ({fld.upper()})"
         elif has_filing_gap:
@@ -454,7 +463,7 @@ class DataAvailabilityAuditor:
             # User acceptance case: full provider exhaustion with Screener reference available
             cls = AvailabilityClassification.REFERENCE_ONLY_AVAILABLE
             action = "INVESTIGATE_UPSTREAM_PARSER_OR_MAPPING_REFERENCE_FOUND_ON_SCREENER"
-        elif max_annual > 0 and min_needed is not None and max_annual < min_needed:
+        elif (max_annual > 0 or raw_records > 0) and min_needed is not None and max_annual < min_needed:
             cls = AvailabilityClassification.INSUFFICIENT_HISTORICAL_DEPTH
             action = f"CONFIRMED_SHORT_HISTORY (has {max_annual} annual periods, requires {min_needed})"
         elif has_invalid_base:
