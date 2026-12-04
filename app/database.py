@@ -11564,6 +11564,10 @@ def _find_missing_fundamental_fields(row: Optional[Dict[str, Any]], friendly: bo
         )
         if _is_missing_metric_val(raw_pat_cagr) and not is_base_loss:
             missing.append("5-Year Profit Growth" if friendly else "pat_cagr_5y")
+    if listing_age >= 5.0 and not is_bfsi and "cfo_pat_5y" in row and _is_missing_metric_val(row.get("cfo_pat_5y")):
+        missing.append("5-Year CFO/PAT Ratio" if friendly else "cfo_pat_5y")
+    if listing_age >= 3.0 and "share_dilution_3y" in row and _is_missing_metric_val(row.get("share_dilution_3y")):
+        missing.append("3-Year Share Dilution" if friendly else "share_dilution_3y")
     if not is_bfsi and _is_missing_metric_val(row.get("debt_to_equity")):
         missing.append("Debt-to-Equity Ratio" if friendly else "debt_to_equity")
     if _is_missing_metric_val(row.get("current_pe")) and _is_missing_metric_val(row.get("current_ev_ebitda")):

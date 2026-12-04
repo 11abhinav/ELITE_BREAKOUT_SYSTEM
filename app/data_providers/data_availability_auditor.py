@@ -79,6 +79,7 @@ _MIN_ANNUAL_PERIODS: Dict[str, int] = {
     "pat_cagr_5y": 6,
     "ROCE": 5,
     "cfo_pat_5y": 5,
+    "share_dilution_3y": 3,
     "debt": 1,
 }
 
@@ -87,6 +88,7 @@ _FIELD_ALIASES: Dict[str, str] = {
     "sales_cagr": "sales_cagr_5y", "sales_cagr_5y": "sales_cagr_5y",
     "pat_cagr": "pat_cagr_5y", "pat_cagr_5y": "pat_cagr_5y",
     "cfo_pat": "cfo_pat_5y", "cfo_pat_5y": "cfo_pat_5y", "cfo_pat_5y_ratio": "cfo_pat_5y",
+    "share_dilution_3y": "share_dilution_3y", "share_dilution_3y_pct": "share_dilution_3y",
     "debt": "debt", "debt_to_equity": "debt", "d/e": "debt",
     "current_ev_ebitda": "current_ev_ebitda", "ev_ebitda": "current_ev_ebitda",
 }

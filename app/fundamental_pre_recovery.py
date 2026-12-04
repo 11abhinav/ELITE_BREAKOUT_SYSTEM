@@ -580,10 +580,20 @@ class FundamentalPreRecoveryEngine:
                 unrecovered = [f for f in missing_fields if f not in (metrics.recovered_fields or {})]
                 # Exclude structurally exempt fields for young companies before sending to cool-off
                 sym_row = df[df["symbol"] == symbol] if "symbol" in df.columns else None
-                l_age = float(sym_row.iloc[0].get("listing_age_years") or 99.0) if (sym_row is not None and not sym_row.empty) else 99.0
+                l_age = 99.0
+                if sym_row is not None and not sym_row.empty:
+                    _raw_age = sym_row.iloc[0].get("listing_age_years")
+                    if _raw_age is not None and not pd.isna(_raw_age):
+                        l_age = float(_raw_age)
+                    else:
+                        _raw_ann = sym_row.iloc[0].get("financial_periods_used") or sym_row.iloc[0].get("annual_filing_count")
+                        if _raw_ann is not None and not pd.isna(_raw_ann) and int(_raw_ann) < 6:
+                            l_age = float(int(_raw_ann))
                 actionable_unrecovered = []
                 for f in unrecovered:
                     if f in ("sales_cagr_5y", "pat_cagr_5y") and l_age < 6.0:
+                        continue
+                    if f in ("cfo_pat_5y", "cfo_pat_5y_ratio") and l_age < 5.0:
                         continue
                     if f in ("share_dilution_3y", "share_dilution_3y_pct") and l_age < 3.0:
                         continue
