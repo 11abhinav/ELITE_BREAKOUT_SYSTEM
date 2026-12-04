@@ -1927,14 +1927,14 @@ class FinancialFilingWatcher:
                         force_backfill
                         or has_corrupt_or_empty_raw
                         or len(sorted_annual_years) == 0
-                        or has_intermediate_gap
                         or (depth_reason is not None)
-                        or has_missing_canonical_metrics
                         or snap_row is None
                         or (freshness not in ("FRESH", "VALID") and len(sorted_annual_years) < 6)
                     )
                     if needs_full_history:
                         min_cutoff = get_historical_cutoff_date(as_of_date)
+                    elif has_intermediate_gap and missing_years:
+                        min_cutoff = f"{min(missing_years) - 1}-04-01"
                     elif has_tail_annual_gap or has_missing_bs_facts:
                         _ann_anchor = str(latest_annual_rec.get("period_end_date") or "")[:10] if latest_annual_rec else ""
                         if _ann_anchor:
@@ -1945,6 +1945,8 @@ class FinancialFilingWatcher:
                             min_cutoff = get_historical_cutoff_date(as_of_date)
                     elif has_quarterly_gap and quarterly_gap_start:
                         min_cutoff = quarterly_gap_start
+                    elif has_missing_canonical_metrics:
+                        min_cutoff = latest_local_period or get_historical_cutoff_date(as_of_date)
                     else:
                         min_cutoff = get_historical_cutoff_date(as_of_date)
                     reason_desc = (
