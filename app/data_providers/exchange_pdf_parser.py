@@ -2854,6 +2854,10 @@ class ExchangePdfParser:
                 score += 40
             if "standalone" in fn or "consolidated" in fn or "results" in fn:
                 score += 15
+            # Prioritize annual / Q4+FY audited filings when recovering missing annuals
+            _ann_pe = str(ann.get("period_end_date") or ann.get("toDate") or "")
+            if _ann_pe.endswith(("-03-31", "-12-31")) or "annual" in f"{d} {t} {fn}" or "audited" in f"{d} {t}":
+                score += 35
             # Heavy penalty for advance meeting notices, prior intimations, and investor presentations
             if any(k in d for k in ("meeting of the board of directors of the company is scheduled", "meeting of the board is scheduled", "meeting scheduled", "prior intimation", "notice of board meeting", "board meeting notice")):
                 score -= 100
@@ -2871,12 +2875,8 @@ class ExchangePdfParser:
             if not isinstance(ann, dict):
                 continue
 
-            # Check up to top 2 scored announcement attachments (stops early as soon as results are extracted)
-            if downloaded_pdf_count >= 2:
-                break
-
-            # If we already parsed records for the requested cutoff, early exit immediately
-            if pdf_records and any(r.period_end_date >= (min_cutoff or "") for r in pdf_records):
+            # Check up to top 4 scored announcement attachments
+            if downloaded_pdf_count >= 4:
                 break
 
             att_file = str(ann.get("attchmntFile") or ann.get("attachmentUrl") or "").strip()
@@ -2968,9 +2968,9 @@ class ExchangePdfParser:
                     f"⚠️ [PDF_FALLBACK: {rca_code}] {sym_u}: {rca_desc} "
                     f"(file={os.path.basename(att_file)}, bytes={len(pdf_bytes)}, period={p_end or 'UNKNOWN'})"
                 )
-            existing_scopes = {(r.period_end_date, r.consolidation) for r in pdf_records}
+            existing_scopes = {(r.period_end_date, r.consolidation, r.period_type) for r in pdf_records}
             for rec in parsed:
-                rec_scope = (rec.period_end_date, rec.consolidation)
+                rec_scope = (rec.period_end_date, rec.consolidation, rec.period_type)
                 if rec_scope not in existing_scopes:
                     logger.info(
                         f"✨ [PDF_FALLBACK: SUCCESS] {sym_u} {rec.period_end_date} ({rec.period_type} {rec.consolidation}): "
@@ -2978,10 +2978,6 @@ class ExchangePdfParser:
                     )
                     pdf_records.append(rec)
                     existing_scopes.add(rec_scope)
-
-            # If desired period was successfully parsed, early exit to avoid downloading more PDFs
-            if pdf_records and any(r.period_end_date >= (min_cutoff or "") for r in pdf_records):
-                break
 
         if pdf_records:
             clear_extraction_failure_rca(sym_u)

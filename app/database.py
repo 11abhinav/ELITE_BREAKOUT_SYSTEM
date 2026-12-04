@@ -11593,11 +11593,15 @@ def _find_missing_fundamental_fields(row: Optional[Dict[str, Any]], friendly: bo
         cfo_val = row.get("cfo_pat_5y_ratio")
         if _is_missing_metric_val(cfo_val):
             cfo_val = row.get("cfo_pat_5y")
-        if _is_missing_metric_val(cfo_val):
+        is_cfo_pat_non_pos = (row.get("cfo_pat_5y_non_positive_den") is True) or (
+            cfo_val is not None and not pd.isna(cfo_val) and float(cfo_val) == -999.0
+        )
+        if _is_missing_metric_val(cfo_val) and not is_cfo_pat_non_pos:
             missing.append("5-Year CFO/PAT Ratio" if friendly else "cfo_pat_5y_ratio")
     if (
         ann_cnt is not None
         and ann_cnt >= 4
+        and listing_age >= 3.0
         and ("share_dilution_3y_pct" in row or "share_dilution_3y" in row)
     ):
         dil_val = row.get("share_dilution_3y_pct")

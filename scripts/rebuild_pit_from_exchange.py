@@ -327,9 +327,19 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
         as_of_date=as_of,
     )
 
-    # Latest filing facts (prefer record with actual revenue/net_profit facts over raw empty placeholders)
+    # Latest filing facts (prefer record with actual revenue/net_profit facts over raw empty placeholders;
+    # for recent IPOs with no annual filing yet, fall back to PIT-eligible quarterly filings)
     fact_eligible = [f for f in pit_eligible_annual if (f.get("revenue") is not None or f.get("net_profit") is not None)]
-    latest_f = fact_eligible[-1] if fact_eligible else (pit_eligible_annual[-1] if pit_eligible_annual else {})
+    fact_eligible_q = [f for f in pit_eligible_quarterly if (f.get("revenue") is not None or f.get("net_profit") is not None)]
+    latest_f = (
+        fact_eligible[-1]
+        if fact_eligible
+        else (
+            pit_eligible_annual[-1]
+            if pit_eligible_annual
+            else (fact_eligible_q[-1] if fact_eligible_q else (pit_eligible_quarterly[-1] if pit_eligible_quarterly else {}))
+        )
+    )
 
     # Share count derivation and validation (C4)
     net_profit_val = latest_f.get("net_profit")
@@ -374,6 +384,26 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
         shares_outstanding_raw=shares_raw_f,
         scanner="PIT_REBUILD",
     )
+    if not shares_res.ok:
+        _pit_share_candidates = list(reversed(pit_eligible_annual)) + list(reversed(pit_eligible_quarterly))
+        for prev_f in _pit_share_candidates:
+            prev_sh = prev_f.get("shares_outstanding")
+            prev_sh_f = None
+            if prev_sh is not None and not pd.isna(prev_sh) and float(prev_sh) > 0:
+                prev_sh_f = float(prev_sh) / 1e6 if float(prev_sh) > 10_000 else float(prev_sh)
+            prev_np = prev_f.get("net_profit")
+            prev_eps = prev_f.get("eps")
+            if prev_sh_f is not None or _same_nonzero_sign(prev_np, prev_eps):
+                cand_res = derive_and_validate_shares(
+                    symbol=sym_u,
+                    net_profit_cr=float(prev_np) if prev_np is not None else None,
+                    eps=float(prev_eps) if prev_eps is not None else None,
+                    shares_outstanding_raw=prev_sh_f,
+                    scanner="PIT_REBUILD",
+                )
+                if cand_res.ok:
+                    shares_res = cand_res
+                    break
 
     # Explicit Shares Governance: Identify source
     if shares_res.derivation_method == DerivationMethod.FILED_DIRECTLY:
@@ -404,11 +434,27 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
                 except Exception:
                     pass
     roce_5y = float(np.mean(roce_vals)) if len(roce_vals) >= 3 else None
+    if not roce_vals and latest_f:
+        r_val = latest_f.get("roce")
+        if r_val is not None and not pd.isna(r_val):
+            roce_vals.append(float(r_val))
+        else:
+            op_l = latest_f.get("operating_profit")
+            eq_l = latest_f.get("total_equity")
+            dt_l = latest_f.get("total_debt") or 0.0
+            if op_l is not None and eq_l is not None:
+                try:
+                    ce_l = float(eq_l) + float(dt_l)
+                    if ce_l > 0:
+                        roce_vals.append(round((float(op_l) / ce_l) * 100.0, 2))
+                except Exception:
+                    pass
 
     # CFO/PAT 5Y ratio (C9)
     cfo_vals = [float(f["operating_cash_flow"]) for f in pit_eligible_annual[-5:] if f.get("operating_cash_flow") is not None and not pd.isna(f.get("operating_cash_flow"))]
     pat_vals = [float(f["net_profit"]) for f in pit_eligible_annual[-5:] if f.get("net_profit") is not None and not pd.isna(f.get("net_profit"))]
     cfo_pat_5y = None
+    cfo_pat_5y_non_positive_den = bool(len(cfo_vals) >= 3 and len(pat_vals) >= 3 and sum(pat_vals) <= 0)
     if len(cfo_vals) >= 3 and len(pat_vals) >= 3 and sum(pat_vals) > 0:
         cfo_pat_5y = float(sum(cfo_vals) / sum(pat_vals))
 
@@ -587,12 +633,43 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
     else:
         prov_status = "UNCERTIFIED"
 
-    # 3-Year Share Dilution
+    # 3-Year Share Dilution (enrich annual rows missing shares/eps from PIT-eligible quarterly filings of matching/adjacent period)
     try:
         from app.financial_data_integrity import compute_share_dilution_3y
     except ImportError:
         from financial_data_integrity import compute_share_dilution_3y
-    dilution_res = compute_share_dilution_3y(pit_eligible_annual, symbol=sym_u)
+    dilution_annual_rows = []
+    qtr_with_dates = []
+    for qf in pit_eligible_quarterly:
+        q_dt = _parse_date_fast(qf.get("period_end_date") or qf.get("period_end"))
+        q_sh = qf.get("shares_outstanding_m") or qf.get("shares_outstanding")
+        q_np, q_eps = qf.get("net_profit"), qf.get("eps")
+        if q_dt and ((q_sh is not None and not pd.isna(q_sh) and float(q_sh) > 0) or _same_nonzero_sign(q_np, q_eps)):
+            qtr_with_dates.append((q_dt, qf))
+    for af in pit_eligible_annual:
+        af_copy = dict(af)
+        a_sh = af_copy.get("shares_outstanding_m") or af_copy.get("shares_outstanding")
+        a_np, a_eps = af_copy.get("net_profit"), af_copy.get("eps")
+        has_own_shares = (a_sh is not None and not pd.isna(a_sh) and float(a_sh) > 0) or _same_nonzero_sign(a_np, a_eps)
+        if not has_own_shares and qtr_with_dates:
+            a_dt = _parse_date_fast(af_copy.get("period_end_date") or af_copy.get("period_end"))
+            if a_dt:
+                best_qf = None
+                best_diff = 96
+                for q_dt, qf in qtr_with_dates:
+                    diff = abs((a_dt - q_dt).days)
+                    if diff < best_diff:
+                        best_diff = diff
+                        best_qf = qf
+                if best_qf is not None:
+                    q_sh = best_qf.get("shares_outstanding_m") or best_qf.get("shares_outstanding")
+                    if q_sh is not None and not pd.isna(q_sh) and float(q_sh) > 0:
+                        af_copy["shares_outstanding"] = float(q_sh)
+                    elif _same_nonzero_sign(best_qf.get("net_profit"), best_qf.get("eps")):
+                        q_sh_derived = (float(best_qf["net_profit"]) * 10.0) / float(best_qf["eps"])
+                        af_copy["shares_outstanding"] = q_sh_derived
+        dilution_annual_rows.append(af_copy)
+    dilution_res = compute_share_dilution_3y(dilution_annual_rows, symbol=sym_u)
     dilution_val = dilution_res.share_dilution_3y
     dilution_status = dilution_res.status.value if hasattr(dilution_res.status, "value") else str(dilution_res.status)
 
@@ -614,6 +691,7 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
         "pat_cagr_5y": pat_cagr_res.cagr if pat_cagr_res.ok else (-999.0 if (pat_cagr_res.reason and "CAGR_BASE_NON_POSITIVE" in pat_cagr_res.reason) else None),
         "pat_base_year_loss": bool(pat_cagr_res.reason and "CAGR_BASE_NON_POSITIVE" in str(pat_cagr_res.reason)),
         "cfo_pat_5y_ratio": round(cfo_pat_5y, 2) if cfo_pat_5y is not None else None,
+        "cfo_pat_5y_non_positive_den": cfo_pat_5y_non_positive_den,
         "debt_to_equity": de_ratio,
         "share_dilution_3y": dilution_val,
         "share_dilution_3y_pct": dilution_val,

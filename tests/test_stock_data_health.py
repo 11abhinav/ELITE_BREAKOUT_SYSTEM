@@ -329,4 +329,114 @@ def test_derive_shares_same_sign_loss_and_quarterly_pit_fallback(tmp_path, monke
     assert row["shares_outstanding_m"] == pytest.approx(60.0, rel=1e-3)
 
 
+def test_young_ipo_dilution_and_cfo_pat_non_positive_den_exemptions():
+    """Young IPOs (<3Y) must not be flagged for share_dilution_3y, and non-positive 5Y PAT sum must not flag cfo_pat_5y_ratio."""
+    from app.database import _find_missing_fundamental_fields
+
+    r_young = _base_healthy_snapshot_row(
+        listing_age_years=1.8,
+        annual_filing_count=4,
+        share_dilution_3y=None,
+        share_dilution_3y_pct=None,
+    )
+    assert "share_dilution_3y" not in _find_missing_fundamental_fields(r_young)
+
+    r_cfo_neg = _base_healthy_snapshot_row(
+        listing_age_years=8.0,
+        annual_filing_count=8,
+        cfo_pat_5y_ratio=None,
+        cfo_pat_5y=None,
+        cfo_pat_5y_non_positive_den=True,
+    )
+    assert "cfo_pat_5y_ratio" not in _find_missing_fundamental_fields(r_cfo_neg)
+
+
+def test_rebuild_quarterly_only_ipo_and_dilution_quarterly_enrichment(tmp_path, monkeypatch):
+    """Verify quarterly-only IPO facts fallback, 3Y dilution quarterly enrichment, and cfo_pat_5y_non_positive_den."""
+    import json
+    from datetime import date
+    import scripts.rebuild_pit_from_exchange as rpe
+
+    monkeypatch.setattr(rpe, "BASE_DIR", str(tmp_path))
+    raw_dir = tmp_path / "data" / "pit_raw_filings"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Brand-new IPO with only 2026-09-30 quarterly filing (zero annuals)
+    ipo_filings = [
+        {
+            "period_end_date": "2026-09-30",
+            "statement_type": "QUARTERLY",
+            "filing_date": "2026-11-12",
+            "revenue": 120.0,
+            "net_profit": 15.0,
+            "operating_profit": 22.0,
+            "total_debt": 10.0,
+            "total_equity": 100.0,
+            "eps": 1.5,
+            "shares_outstanding": 100.0,
+        }
+    ]
+    (raw_dir / "NEWIPO.json").write_text(json.dumps(ipo_filings), encoding="utf-8")
+    ipo_row = rpe.compute_canonical_symbol_row("NEWIPO", date(2026, 12, 4))
+    assert ipo_row["revenue"] == pytest.approx(120.0)
+    assert ipo_row["net_profit"] == pytest.approx(15.0)
+    assert ipo_row["roce"] == pytest.approx(20.0)
+    assert ipo_row["debt_to_equity"] == pytest.approx(0.1)
+    assert ipo_row["shares_outstanding_m"] == pytest.approx(100.0)
+
+    # 2. Old stock where 2023-03-31 and 2026-03-31 annuals lack shares/eps, but Q4 quarterlies have them,
+    #    and 5Y cumulative PAT <= 0 -> cfo_pat_5y_non_positive_den=True
+    old_filings = [
+        {"period_end_date": "2022-03-31", "statement_type": "ANNUAL", "filing_date": "2022-05-20", "revenue": 100.0, "net_profit": -30.0, "operating_cash_flow": 5.0, "total_equity": 80.0, "total_debt": 10.0},
+        {"period_end_date": "2023-03-31", "statement_type": "ANNUAL", "filing_date": "2023-05-20", "revenue": 110.0, "net_profit": -20.0, "operating_cash_flow": 8.0, "total_equity": 90.0, "total_debt": 10.0, "shares_outstanding": None, "eps": None},
+        {"period_end_date": "2023-03-31", "statement_type": "QUARTERLY", "filing_date": "2023-05-20", "revenue": 30.0, "net_profit": 10.0, "eps": 1.0, "shares_outstanding": None},
+        {"period_end_date": "2024-03-31", "statement_type": "ANNUAL", "filing_date": "2024-05-20", "revenue": 120.0, "net_profit": 10.0, "operating_cash_flow": 12.0, "total_equity": 100.0, "total_debt": 10.0},
+        {"period_end_date": "2025-03-31", "statement_type": "ANNUAL", "filing_date": "2025-05-20", "revenue": 130.0, "net_profit": 15.0, "operating_cash_flow": 15.0, "total_equity": 110.0, "total_debt": 10.0},
+        {"period_end_date": "2026-03-31", "statement_type": "ANNUAL", "filing_date": "2026-05-20", "revenue": 140.0, "net_profit": 20.0, "operating_cash_flow": 18.0, "total_equity": 120.0, "total_debt": 10.0, "shares_outstanding": None, "eps": None},
+        {"period_end_date": "2026-03-31", "statement_type": "QUARTERLY", "filing_date": "2026-05-20", "revenue": 40.0, "net_profit": 11.0, "eps": 1.0, "shares_outstanding": None},
+    ]
+    (raw_dir / "OLDDIL.json").write_text(json.dumps(old_filings), encoding="utf-8")
+    old_row = rpe.compute_canonical_symbol_row("OLDDIL", date(2026, 12, 4))
+    assert old_row["share_dilution_3y"] == pytest.approx(10.0, rel=1e-3)
+    assert old_row["cfo_pat_5y_ratio"] is None
+    assert old_row["cfo_pat_5y_non_positive_den"] is True
+
+
+def test_pdf_fallback_does_not_abort_before_annual_pdf(monkeypatch):
+    """Tier-3 PDF fallback must prioritize annual PDFs and not break after 1 quarterly PDF."""
+    from app.data_providers.exchange_pdf_parser import ExchangePdfParser
+    from app.data_providers.fundamental_models import RawFinancialRecord, ConsolidationType
+
+    parser = ExchangePdfParser()
+    monkeypatch.setattr(parser, "download_pdf", lambda url, announcement_metadata=None: b"%PDF-1.4 dummy")
+    calls = []
+
+    def _fake_parse(pdf_bytes, sym_u, announcement_metadata=None):
+        pe = announcement_metadata.get("period_end_date")
+        calls.append(pe)
+        pt = "ANNUAL" if pe.endswith("-03-31") else "QUARTERLY"
+        return [
+            RawFinancialRecord(
+                symbol=sym_u,
+                period_end_date=pe,
+                period_type=pt,
+                consolidation=ConsolidationType.STANDALONE,
+                source="NSE_ANNOUNCEMENT_PDF",
+                revenue=100.0,
+                net_profit=10.0,
+                availability_date=pe,
+            )
+        ]
+
+    monkeypatch.setattr(parser, "parse_sebi_reg33_pdf", _fake_parse)
+    anns = [
+        {"period_end_date": "2025-12-31", "desc": "Outcome of Board Meeting - Financial Results", "attchmntFile": "https://example.com/q3.pdf"},
+        {"period_end_date": "2026-03-31", "desc": "Outcome of Board Meeting - Financial Results", "attchmntFile": "https://example.com/fy26.pdf"},
+    ]
+    recs = parser.fetch_pdf_fallback_records("TESTBANK", anns, existing_xml_periods=set(), min_cutoff="2020-01-01")
+    assert "2026-03-31" in calls
+    assert any(r.period_end_date == "2026-03-31" and r.period_type == "ANNUAL" for r in recs)
+
+
+
 
