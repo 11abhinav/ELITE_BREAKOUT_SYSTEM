@@ -1061,6 +1061,19 @@ class FinancialFilingWatcher:
             except Exception as _e_ctx:
                 logger.debug(f"[filling scanner] Standalone execution context init note: {_e_ctx}")
 
+        # Ensure pit_raw_bundle from Postgres DB is restored/merged before checking local files
+        # (prevents fresh containers or dashboard_server triggers from seeing latest_local=NONE
+        # and re-downloading all historical filings from 2020-01-01).
+        if self.pit_raw_dir == BASE_DIR / "data" / "pit_raw_filings":
+            try:
+                try:
+                    from app.database import restore_pit_raw_bundle_from_db
+                except ImportError:
+                    from database import restore_pit_raw_bundle_from_db
+                restore_pit_raw_bundle_from_db()
+            except Exception as _rb_err:
+                logger.debug(f"[filling scanner] DB pit_raw_bundle pre-poll restore note: {_rb_err}")
+
         # Pre-load snapshot cache ONCE in memory to avoid repeated parquet disk reads
         snap_lookup: Dict[str, Any] = {}
         try:

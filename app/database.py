@@ -7983,7 +7983,11 @@ def upload_pit_raw_bundle_to_db() -> bool:
         return False
 
 
-def restore_pit_raw_bundle_from_db() -> bool:
+_PIT_RAW_RESTORE_LOCK = threading.Lock()
+_LAST_PIT_RAW_RESTORE_TS = 0.0
+
+
+def restore_pit_raw_bundle_from_db(force: bool = False) -> bool:
     """
     Restores or merges the latest pit_raw_bundle from PostgreSQL parquet_cache into data/pit_raw_filings/
     on server boot.
@@ -7991,141 +7995,151 @@ def restore_pit_raw_bundle_from_db() -> bool:
     Never blindly overwrite a newer, more complete, or non-null local JSON file on disk
     with an older tar archive entry from the database.
     """
+    global _LAST_PIT_RAW_RESTORE_TS
     import io
     import json
     import tarfile
     from pathlib import Path
 
-    raw_dir = Path(__file__).resolve().parent.parent / "data" / "pit_raw_filings"
-    os.makedirs(raw_dir, exist_ok=True)
-    init_db()
-    try:
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT data, date FROM parquet_cache WHERE name = 'pit_raw_bundle' ORDER BY date DESC LIMIT 1")
-                row = cur.fetchone()
-                if not row or not row[0] or not isinstance(row[0], (bytes, bytearray, memoryview)):
-                    logger.info("ℹ️ [PIT RAW BOOT] No pit_raw_bundle found in DB parquet_cache.")
-                    return False
+    with _PIT_RAW_RESTORE_LOCK:
+        now_mono = time.monotonic()
+        if not force and _LAST_PIT_RAW_RESTORE_TS > 0 and (now_mono - _LAST_PIT_RAW_RESTORE_TS) < 300.0:
+            return True
 
-                binary_data = bytes(row[0])
-                bio = io.BytesIO(binary_data)
-                restored_count = 0
-                merged_count = 0
-                skipped_count = 0
+        raw_dir = Path(__file__).resolve().parent.parent / "data" / "pit_raw_filings"
+        os.makedirs(raw_dir, exist_ok=True)
+        init_db()
+        try:
+            with get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT data, date FROM parquet_cache WHERE name = 'pit_raw_bundle' ORDER BY date DESC LIMIT 1")
+                    row = cur.fetchone()
+                    if not row or not row[0] or not isinstance(row[0], (bytes, bytearray, memoryview)):
+                        logger.info("ℹ️ [PIT RAW BOOT] No pit_raw_bundle found in DB parquet_cache.")
+                        return False
 
-                with tarfile.open(fileobj=bio, mode="r:gz") as tar:
-                    for member in tar.getmembers():
-                        if not member.name.endswith(".json"):
-                            continue
-                        safe_name = os.path.basename(member.name)
-                        dest_path = raw_dir / safe_name
+                    binary_data = bytes(row[0])
+                    bio = io.BytesIO(binary_data)
+                    restored_count = 0
+                    merged_count = 0
+                    skipped_count = 0
 
-                        f_in_tar = tar.extractfile(member)
-                        if not f_in_tar:
-                            continue
-                        tar_bytes = f_in_tar.read()
+                    def _atomic_write_bytes(target_p: Path, payload: bytes) -> None:
+                        tmp_p = target_p.with_suffix(f".json.tmp.{os.getpid()}.{threading.get_ident()}")
+                        with open(tmp_p, "wb") as out_f:
+                            out_f.write(payload)
+                        os.replace(tmp_p, target_p)
 
-                        if not dest_path.exists() or dest_path.stat().st_size == 0:
-                            with open(dest_path, "wb") as out_f:
-                                out_f.write(tar_bytes)
-                            restored_count += 1
-                            continue
+                    with tarfile.open(fileobj=bio, mode="r:gz") as tar:
+                        for member in tar.getmembers():
+                            if not member.name.endswith(".json"):
+                                continue
+                            safe_name = os.path.basename(member.name)
+                            dest_path = raw_dir / safe_name
 
-                        try:
-                            tar_data = json.loads(tar_bytes.decode("utf-8"))
-                            with open(dest_path, "r", encoding="utf-8") as local_f:
-                                local_data = json.load(local_f)
+                            f_in_tar = tar.extractfile(member)
+                            if not f_in_tar:
+                                continue
+                            tar_bytes = f_in_tar.read()
 
-                            if not isinstance(local_data, list) or len(local_data) == 0:
-                                with open(dest_path, "wb") as out_f:
-                                    out_f.write(tar_bytes)
+                            if not dest_path.exists() or dest_path.stat().st_size == 0:
+                                _atomic_write_bytes(dest_path, tar_bytes)
                                 restored_count += 1
                                 continue
 
-                            if not isinstance(tar_data, list) or len(tar_data) == 0:
-                                skipped_count += 1
-                                continue
+                            try:
+                                tar_data = json.loads(tar_bytes.decode("utf-8"))
+                                with open(dest_path, "r", encoding="utf-8") as local_f:
+                                    local_data = json.load(local_f)
 
-                            def _latest_fact_period(recs):
-                                best_p = ""
-                                non_null_facts = 0
-                                for r in recs:
-                                    if not isinstance(r, dict):
-                                        continue
-                                    p = str(r.get("period_end_date") or r.get("period_end") or r.get("date") or "")[:10]
-                                    has_facts = (r.get("revenue") is not None or r.get("net_profit") is not None)
-                                    if has_facts and p > best_p:
-                                        best_p = p
-                                    for fk in ("revenue", "net_profit", "operating_cash_flow", "total_debt", "ebit", "eps", "roce", "roe"):
-                                        if r.get(fk) is not None:
-                                            non_null_facts += 1
-                                return best_p, non_null_facts
-
-                            local_best, local_facts = _latest_fact_period(local_data)
-                            tar_best, tar_facts = _latest_fact_period(tar_data)
-
-                            if local_best > tar_best and len(local_data) >= len(tar_data) and local_facts >= tar_facts:
-                                skipped_count += 1
-                                continue
-                            if local_best == tar_best and len(local_data) >= len(tar_data) and local_facts > tar_facts:
-                                skipped_count += 1
-                                continue
-
-                            local_keys = {
-                                (str(r.get("period_end_date") or r.get("period_end") or r.get("date") or "")[:10],
-                                 str(r.get("statement_type") or r.get("period") or "").upper(),
-                                 str(r.get("basis") or "").upper()): idx
-                                for idx, r in enumerate(local_data) if isinstance(r, dict)
-                            }
-
-                            modified = False
-                            _MERGE_FACT_KEYS = (
-                                "revenue", "net_profit", "operating_cash_flow", "total_debt",
-                                "total_equity", "ebit", "operating_profit", "eps", "roce", "roe",
-                                "interest_expense", "depreciation", "cash_and_equivalents",
-                            )
-                            for tr in tar_data:
-                                if not isinstance(tr, dict):
+                                if not isinstance(local_data, list) or len(local_data) == 0:
+                                    _atomic_write_bytes(dest_path, tar_bytes)
+                                    restored_count += 1
                                     continue
-                                tk = (str(tr.get("period_end_date") or tr.get("period_end") or tr.get("date") or "")[:10],
-                                      str(tr.get("statement_type") or tr.get("period") or "").upper(),
-                                      str(tr.get("basis") or "").upper())
-                                if tk[0] and tk not in local_keys:
-                                    local_data.append(tr)
-                                    modified = True
-                                elif tk in local_keys:
-                                    loc_r = local_data[local_keys[tk]]
-                                    for fk in _MERGE_FACT_KEYS:
-                                        if loc_r.get(fk) is None and tr.get(fk) is not None:
-                                            loc_r[fk] = tr.get(fk)
-                                            modified = True
 
-                            if modified:
-                                with open(dest_path, "w", encoding="utf-8") as out_f:
-                                    json.dump(local_data, out_f, indent=2)
-                                merged_count += 1
-                            else:
+                                if not isinstance(tar_data, list) or len(tar_data) == 0:
+                                    skipped_count += 1
+                                    continue
+
+                                def _latest_fact_period(recs):
+                                    best_p = ""
+                                    non_null_facts = 0
+                                    for r in recs:
+                                        if not isinstance(r, dict):
+                                            continue
+                                        p = str(r.get("period_end_date") or r.get("period_end") or r.get("date") or "")[:10]
+                                        has_facts = (r.get("revenue") is not None or r.get("net_profit") is not None)
+                                        if has_facts and p > best_p:
+                                            best_p = p
+                                        for fk in ("revenue", "net_profit", "operating_cash_flow", "total_debt", "ebit", "eps", "roce", "roe"):
+                                            if r.get(fk) is not None:
+                                                non_null_facts += 1
+                                    return best_p, non_null_facts
+
+                                local_best, local_facts = _latest_fact_period(local_data)
+                                tar_best, tar_facts = _latest_fact_period(tar_data)
+
+                                if local_best > tar_best and len(local_data) >= len(tar_data) and local_facts >= tar_facts:
+                                    skipped_count += 1
+                                    continue
+                                if local_best == tar_best and len(local_data) >= len(tar_data) and local_facts > tar_facts:
+                                    skipped_count += 1
+                                    continue
+
+                                local_keys = {
+                                    (str(r.get("period_end_date") or r.get("period_end") or r.get("date") or "")[:10],
+                                     str(r.get("statement_type") or r.get("period") or "").upper(),
+                                     str(r.get("basis") or "").upper()): idx
+                                    for idx, r in enumerate(local_data) if isinstance(r, dict)
+                                }
+
+                                modified = False
+                                _MERGE_FACT_KEYS = (
+                                    "revenue", "net_profit", "operating_cash_flow", "total_debt",
+                                    "total_equity", "ebit", "operating_profit", "eps", "roce", "roe",
+                                    "interest_expense", "depreciation", "cash_and_equivalents",
+                                )
+                                for tr in tar_data:
+                                    if not isinstance(tr, dict):
+                                        continue
+                                    tk = (str(tr.get("period_end_date") or tr.get("period_end") or tr.get("date") or "")[:10],
+                                          str(tr.get("statement_type") or tr.get("period") or "").upper(),
+                                          str(tr.get("basis") or "").upper())
+                                    if tk[0] and tk not in local_keys:
+                                        local_data.append(tr)
+                                        modified = True
+                                    elif tk in local_keys:
+                                        loc_r = local_data[local_keys[tk]]
+                                        for fk in _MERGE_FACT_KEYS:
+                                            if loc_r.get(fk) is None and tr.get(fk) is not None:
+                                                loc_r[fk] = tr.get(fk)
+                                                modified = True
+
+                                if modified:
+                                    _atomic_write_bytes(dest_path, json.dumps(local_data, indent=2).encode("utf-8"))
+                                    merged_count += 1
+                                else:
+                                    skipped_count += 1
+
+                            except Exception as parse_err:
+                                logger.debug(f"[PIT RAW BOOT] Merge error for {safe_name}: {parse_err}")
                                 skipped_count += 1
 
-                        except Exception as parse_err:
-                            logger.debug(f"[PIT RAW BOOT] Merge error for {safe_name}: {parse_err}")
-                            skipped_count += 1
-
-                logger.info(
-                    f"✅ [PIT RAW BOOT] Processed DB bundle (date: {row[1]}): "
-                    f"{restored_count} extracted, {merged_count} merged, {skipped_count} local files preserved."
-                )
-                global _AUDIT_RAW_FILINGS_CACHE, _AUDIT_RAW_FILINGS_LAST_SCAN, _AUDIT_RAW_DIR_MTIME
-                _AUDIT_RAW_FILINGS_CACHE = None
-                _AUDIT_RAW_FILINGS_LAST_SCAN = 0.0
-                _AUDIT_RAW_DIR_MTIME = 0.0
-                clear_unified_stock_data_health_cache()
-                clear_canonical_snapshot_cache()
-                return True
-    except Exception as e:
-        logger.error(f"❌ [PIT RAW BOOT] Restore error: {e}", exc_info=True)
-        return False
+                    logger.info(
+                        f"✅ [PIT RAW BOOT] Processed DB bundle (date: {row[1]}): "
+                        f"{restored_count} extracted, {merged_count} merged, {skipped_count} local files preserved."
+                    )
+                    global _AUDIT_RAW_FILINGS_CACHE, _AUDIT_RAW_FILINGS_LAST_SCAN, _AUDIT_RAW_DIR_MTIME
+                    _AUDIT_RAW_FILINGS_CACHE = None
+                    _AUDIT_RAW_FILINGS_LAST_SCAN = 0.0
+                    _AUDIT_RAW_DIR_MTIME = 0.0
+                    clear_unified_stock_data_health_cache()
+                    clear_canonical_snapshot_cache()
+                    _LAST_PIT_RAW_RESTORE_TS = time.monotonic()
+                    return True
+        except Exception as e:
+            logger.error(f"❌ [PIT RAW BOOT] Restore error: {e}", exc_info=True)
+            return False
 
 
 def restore_filing_watcher_state_from_db() -> bool:

@@ -1382,23 +1382,22 @@ def run_system_scheduler():
                 else:
                     logger.warning("⚠️ [CANONICAL BOOT] DB already has canonical_pit_rebuilt. Preserving DB state (zero boot overwrite).")
 
-            try:
-                from database import reconcile_and_purge_restored_cooloffs
-                reconcile_and_purge_restored_cooloffs()
-            except Exception as _rc_err:
-                logger.debug(f"[BOOT] Reconcile cooloffs note: {_rc_err}")
-
-            # Step 0: Ensure pit_raw_filings directory exists and is populated
+            # Step 0: Restore pit_raw_filings from DB BEFORE cooloff reconciliation so raw index is up-to-date
             pit_raw_dir = os.path.join(DATA_DIR, "pit_raw_filings")
             pit_parquet_dir = os.path.join(DATA_DIR, "pit_fundamentals_v1")
             pit_parquet_path = os.path.join(pit_parquet_dir, "pit_fundamentals_v1.parquet")
 
-            # Restore any newer raw filings bundle from DB
             try:
                 from database import restore_pit_raw_bundle_from_db
                 restore_pit_raw_bundle_from_db()
             except Exception as _pr_err:
                 logger.debug(f"[PIT RAW BOOT] Notice: {_pr_err}")
+
+            try:
+                from database import reconcile_and_purge_restored_cooloffs
+                reconcile_and_purge_restored_cooloffs()
+            except Exception as _rc_err:
+                logger.debug(f"[BOOT] Reconcile cooloffs note: {_rc_err}")
 
             if not os.path.exists(pit_raw_dir) or len(glob.glob(os.path.join(pit_raw_dir, "*.json"))) == 0:
                 for seed_cand in ["/app/data_seed/pit_raw_filings", "/app/data/pit_raw_filings", os.path.join(BASE_DIR, "data", "pit_raw_filings")]:
