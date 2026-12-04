@@ -270,9 +270,22 @@ class TestD4StaleIndicatorFreshnessIndependence(unittest.TestCase):
 
         mock_cur = MagicMock()
         # Lifecycle gate pre-check (via evaluate_buy_eligibility) passes.
-        # open-alert SELECT returns None, same-day re-entry SELECT returns None,
-        # INSERT RETURNING yields (alert_id=99, is_insert=True).
-        mock_cur.fetchone.side_effect = [None, None, (99, True)]
+        # Route fetchone by SQL so background threads sharing patched get_connection
+        # (e.g. parquet_cache lookups) cannot shift the cursor side_effect sequence:
+        # open-alert SELECT -> None, same-day re-entry SELECT -> None,
+        # INSERT INTO alerts ... RETURNING -> (alert_id=99, is_insert=True).
+        last_sql = {"text": ""}
+
+        def _exec_capture(sql, *args, **kwargs):
+            last_sql["text"] = str(sql or "")
+
+        def _fetchone_by_sql():
+            if "INSERT INTO alerts" in last_sql["text"]:
+                return (99, True)
+            return None
+
+        mock_cur.execute.side_effect = _exec_capture
+        mock_cur.fetchone.side_effect = _fetchone_by_sql
         mock_conn = MagicMock()
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
 
