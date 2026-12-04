@@ -17,7 +17,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import database as _db_mod
 from database import (
+    _find_missing_fundamental_fields,
     get_stale_stocks_audit,
     get_fresh_stocks_audit,
     get_stock_filings_detail,
@@ -25,6 +27,16 @@ from database import (
     remove_stale_stock_from_cooloff,
 )
 from dashboard_server import app, _session_cache
+
+
+@pytest.fixture(autouse=True)
+def _use_local_canonical_snapshot(monkeypatch):
+    """Ensure local canonical_pit_rebuilt.parquet is used when DB parquet_cache is empty."""
+    canon_path = Path(__file__).resolve().parent.parent / "data" / "canonical_pit_rebuilt.parquet"
+    if canon_path.exists():
+        monkeypatch.setattr(_db_mod, "_BOOT_SYNC_COMPLETE", True)
+        monkeypatch.setattr(_db_mod, "_CANONICAL_DF_CACHE", None)
+        monkeypatch.setattr(_db_mod, "_CANONICAL_DF_MTIME", None)
 
 
 def test_get_stale_stocks_audit_structure():
@@ -155,5 +167,120 @@ def test_unauthorized_endpoints_return_message():
         assert "error" in data
         assert "message" in data
         assert "Unauthorized" in data["message"] or "expired" in data["message"]
+
+
+def _base_healthy_snapshot_row(**overrides):
+    row = {
+        "symbol": "TESTSYM",
+        "is_bfsi": False,
+        "listing_age_years": 7.0,
+        "annual_filing_count": 7,
+        "roce_5y_avg": 18.0,
+        "sales_cagr_5y": 14.0,
+        "pat_cagr_5y": 16.0,
+        "cfo_pat_5y_ratio": 1.05,
+        "cfo_pat_5y": 1.05,
+        "share_dilution_3y_pct": 1.2,
+        "share_dilution_3y": 1.2,
+        "debt_to_equity": 0.2,
+        "current_pe": 22.0,
+        "current_ev_ebitda": 14.0,
+        "cmp": 500.0,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_find_missing_fundamental_fields_eligibility_and_aliases():
+    # 1. 3.16Y, 2 annual filings -> Not stale for dilution
+    r1 = _base_healthy_snapshot_row(
+        listing_age_years=3.16,
+        annual_filing_count=2,
+        share_dilution_3y_pct=None,
+        share_dilution_3y=None,
+    )
+    assert "share_dilution_3y" not in _find_missing_fundamental_fields(r1)
+
+    # 2. 3.21Y, 3 annual filings -> Not stale for dilution
+    r2 = _base_healthy_snapshot_row(
+        listing_age_years=3.21,
+        annual_filing_count=3,
+        share_dilution_3y_pct=None,
+        share_dilution_3y=None,
+    )
+    assert "share_dilution_3y" not in _find_missing_fundamental_fields(r2)
+
+    # 3. 4.5Y, 5 annual filings, dilution missing -> STALE
+    r3 = _base_healthy_snapshot_row(
+        listing_age_years=4.5,
+        annual_filing_count=5,
+        share_dilution_3y_pct=None,
+        share_dilution_3y=None,
+    )
+    assert "share_dilution_3y" in _find_missing_fundamental_fields(r3)
+
+    # 4. Dilution primary null, percentage alias populated -> FRESH for dilution
+    r4 = _base_healthy_snapshot_row(
+        share_dilution_3y=None,
+        share_dilution_3y_pct=2.5,
+    )
+    assert "share_dilution_3y" not in _find_missing_fundamental_fields(r4)
+
+    # 5. CFO primary null, ratio alias populated -> FRESH for CFO/PAT
+    r5 = _base_healthy_snapshot_row(
+        cfo_pat_5y=None,
+        cfo_pat_5y_ratio=1.1,
+    )
+    assert "cfo_pat_5y_ratio" not in _find_missing_fundamental_fields(r5)
+
+    # 6. Mature stock, both aliases missing (including infinity / NaN) -> STALE
+    r6 = _base_healthy_snapshot_row(
+        listing_age_years=8.0,
+        annual_filing_count=8,
+        share_dilution_3y=float("inf"),
+        share_dilution_3y_pct=float("nan"),
+        cfo_pat_5y=None,
+        cfo_pat_5y_ratio=float("-inf"),
+    )
+    missing_r6 = _find_missing_fundamental_fields(r6)
+    assert "share_dilution_3y" in missing_r6
+    assert "cfo_pat_5y_ratio" in missing_r6
+
+    # 7. Annual filing count unknown -> No automatic stale classification solely from listing age
+    r7 = _base_healthy_snapshot_row(
+        listing_age_years=8.0,
+        annual_filing_count=None,
+        annual_count=None,
+        financial_periods_used=None,
+        share_dilution_3y=None,
+        share_dilution_3y_pct=None,
+        cfo_pat_5y=None,
+        cfo_pat_5y_ratio=None,
+    )
+    missing_r7 = _find_missing_fundamental_fields(r7)
+    assert "share_dilution_3y" not in missing_r7
+    assert "cfo_pat_5y_ratio" not in missing_r7
+
+    # 8. Annual filing count precedence: annual_filing_count > annual_count > financial_periods_used
+    r8_fallback_annual_count = _base_healthy_snapshot_row(
+        listing_age_years=3.2,
+        annual_filing_count=None,
+        annual_count=5,
+        financial_periods_used=2,
+        share_dilution_3y=None,
+        share_dilution_3y_pct=None,
+    )
+    assert "share_dilution_3y" in _find_missing_fundamental_fields(r8_fallback_annual_count)
+
+    r8_fallback_periods = _base_healthy_snapshot_row(
+        listing_age_years=3.2,
+        annual_filing_count=None,
+        annual_count=None,
+        financial_periods_used=2,
+        share_dilution_3y=None,
+        share_dilution_3y_pct=None,
+    )
+    assert "share_dilution_3y" not in _find_missing_fundamental_fields(r8_fallback_periods)
+
 
 

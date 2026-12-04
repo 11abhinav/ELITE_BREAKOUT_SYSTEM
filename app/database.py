@@ -27,6 +27,7 @@
 import os
 import time
 import json
+import math
 import sys
 if __name__ == "app.database":
     sys.modules.setdefault("database", sys.modules[__name__])
@@ -11504,12 +11505,12 @@ def _classify_reason_category(reason: str, failures: Any = None) -> str:
 
 
 def _is_missing_metric_val(v: Any) -> bool:
-    """Return True if a snapshot metric value is None, NaN, or a missing-value sentinel."""
+    """Return True if a snapshot metric value is None, NaN, infinite, or a missing-value sentinel."""
     if v is None or pd.isna(v):
         return True
     try:
         fv = float(v)
-        return fv <= -900.0 or fv == 9999.0
+        return (not math.isfinite(fv)) or fv <= -900.0 or fv == 9999.0
     except Exception:
         return True
 
@@ -11538,11 +11539,15 @@ def _find_missing_fundamental_fields(row: Optional[Dict[str, Any]], friendly: bo
     missing: List[str] = []
     is_bfsi = _safe_is_bfsi(row)
     raw_age = row.get("listing_age_years")
-    raw_ann_cnt = row.get("annual_filing_count") or row.get("annual_count") or row.get("financial_periods_used")
-    try:
-        ann_cnt = int(raw_ann_cnt) if (raw_ann_cnt is not None and not pd.isna(raw_ann_cnt)) else None
-    except Exception:
-        ann_cnt = None
+    ann_cnt: Optional[int] = None
+    for _ann_key in ("annual_filing_count", "annual_count", "financial_periods_used"):
+        _raw_ann = row.get(_ann_key)
+        if _raw_ann is not None and not pd.isna(_raw_ann):
+            try:
+                ann_cnt = int(float(_raw_ann))
+                break
+            except Exception:
+                continue
     if raw_age is None or pd.isna(raw_age):
         # If listing age is unknown and fewer than 6 annual filings exist, do not assume >=6Y history
         listing_age = 99.0 if (ann_cnt is None or ann_cnt >= 6) else float(ann_cnt)
@@ -11564,10 +11569,28 @@ def _find_missing_fundamental_fields(row: Optional[Dict[str, Any]], friendly: bo
         )
         if _is_missing_metric_val(raw_pat_cagr) and not is_base_loss:
             missing.append("5-Year Profit Growth" if friendly else "pat_cagr_5y")
-    if listing_age >= 5.0 and not is_bfsi and "cfo_pat_5y" in row and _is_missing_metric_val(row.get("cfo_pat_5y")):
-        missing.append("5-Year CFO/PAT Ratio" if friendly else "cfo_pat_5y")
-    if listing_age >= 3.0 and "share_dilution_3y" in row and _is_missing_metric_val(row.get("share_dilution_3y")):
-        missing.append("3-Year Share Dilution" if friendly else "share_dilution_3y")
+    if (
+        ann_cnt is not None
+        and ann_cnt >= 5
+        and listing_age >= 5.0
+        and not is_bfsi
+        and ("cfo_pat_5y_ratio" in row or "cfo_pat_5y" in row)
+    ):
+        cfo_val = row.get("cfo_pat_5y_ratio")
+        if _is_missing_metric_val(cfo_val):
+            cfo_val = row.get("cfo_pat_5y")
+        if _is_missing_metric_val(cfo_val):
+            missing.append("5-Year CFO/PAT Ratio" if friendly else "cfo_pat_5y_ratio")
+    if (
+        ann_cnt is not None
+        and ann_cnt >= 4
+        and ("share_dilution_3y_pct" in row or "share_dilution_3y" in row)
+    ):
+        dil_val = row.get("share_dilution_3y_pct")
+        if _is_missing_metric_val(dil_val):
+            dil_val = row.get("share_dilution_3y")
+        if _is_missing_metric_val(dil_val):
+            missing.append("3-Year Share Dilution" if friendly else "share_dilution_3y")
     if not is_bfsi and _is_missing_metric_val(row.get("debt_to_equity")):
         missing.append("Debt-to-Equity Ratio" if friendly else "debt_to_equity")
     if _is_missing_metric_val(row.get("current_pe")) and _is_missing_metric_val(row.get("current_ev_ebitda")):
