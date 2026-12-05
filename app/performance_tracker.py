@@ -1618,6 +1618,14 @@ def recalculate_specific_alerts(alert_ids: list[int]) -> list[dict]:
         save_system_state("performance_summary", json.dumps(summary, default=str))
         save_system_state("performance_generated_at", json.dumps(perf_blob["generated_at"]))
         save_system_state("performance_data", payload_str)
+        try:
+            os.makedirs(os.path.dirname(PERF_JSON_PATH), exist_ok=True)
+            _tmp_perf = f"{PERF_JSON_PATH}.tmp.{os.getpid()}_{threading.get_ident()}"
+            with open(_tmp_perf, "w", encoding="utf-8") as _pf:
+                _pf.write(payload_str)
+            os.replace(_tmp_perf, PERF_JSON_PATH)
+        except Exception as _pj_err:
+            logger.debug(f"Could not write PERF_JSON_PATH on disk: {_pj_err}")
 
         perf_json_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "performance_data.json")
         try:
@@ -2156,7 +2164,7 @@ def build_performance_data(fast_mode=False, force_live_fetch=False, recalc_ids: 
     judged  = [t for t in trades if t.get("status") in ("WIN", "LOSS", "NEUTRAL", "CLOSED")]
     winners = [t for t in judged if t.get("status") == "WIN" or (t.get("status") == "CLOSED" and (t.get("pnl_pct") or 0.0) > 0)]
     losers  = [t for t in judged if t.get("status") == "LOSS" or (t.get("status") == "CLOSED" and (t.get("pnl_pct") or 0.0) <= 0)]
-    open_p  = [t for t in trades if t.get("status") in ("OPEN", "SELL_REVIEW", "TRAILING")]
+    open_p  = [t for t in trades if t.get("status") in ("OPEN", "ACTIVE", "PARTIAL_WIN_1", "PARTIAL_WIN_2", "SELL_REVIEW", "TRAILING")]
     sl_closed     = [t for t in judged if t.get("stopped_out")]
     target_closed = [t for t in judged if t.get("target_hit")]
     wr        = summary["win_rate"]
@@ -2321,6 +2329,14 @@ def build_performance_data(fast_mode=False, force_live_fetch=False, recalc_ids: 
         save_system_state("performance_generated_at", json.dumps(payload["generated_at"]))
         save_system_state("performance_data", payload_str)
         try:
+            os.makedirs(os.path.dirname(PERF_JSON_PATH), exist_ok=True)
+            _tmp_perf = f"{PERF_JSON_PATH}.tmp.{os.getpid()}_{threading.get_ident()}"
+            with open(_tmp_perf, "w", encoding="utf-8") as _pf:
+                _pf.write(payload_str)
+            os.replace(_tmp_perf, PERF_JSON_PATH)
+        except Exception as _pj_err:
+            logger.debug(f"Could not write PERF_JSON_PATH on disk: {_pj_err}")
+        try:
             from dashboard_server import invalidate_performance_cache
             invalidate_performance_cache()
         except Exception:
@@ -2393,6 +2409,14 @@ def _write_empty():
         save_system_state("performance_summary", json.dumps(payload["summary"], default=str))
         save_system_state("performance_generated_at", json.dumps(payload["generated_at"]))
         save_system_state("performance_data", payload_str)
+        try:
+            os.makedirs(os.path.dirname(PERF_JSON_PATH), exist_ok=True)
+            _tmp_perf = f"{PERF_JSON_PATH}.tmp.{os.getpid()}_{threading.get_ident()}"
+            with open(_tmp_perf, "w", encoding="utf-8") as _pf:
+                _pf.write(payload_str)
+            os.replace(_tmp_perf, PERF_JSON_PATH)
+        except Exception as _pj_err:
+            logger.debug(f"Could not write PERF_JSON_PATH on disk: {_pj_err}")
         logger.info("✅ PERFORMANCE TRACKER | Stored empty performance metrics in PostgreSQL")
     except Exception:
         logger.exception("❌ PERFORMANCE TRACKER | Failed to store empty metrics in DB")

@@ -418,6 +418,8 @@ def normalize_scanner_name(scanner_name: Optional[str]) -> str:
         return "ACCUMULATION"
     if "QUALITY_VALUE_RECOVERY" in s or "RECOVERY_WEALTH" in s or "RECOVERY" in s:
         return "QUALITY_VALUE_RECOVERY"
+    if "QUALITY_COMPOUNDER" in s:
+        return "QUALITY_COMPOUNDER"
     if "TECHNICAL" in s:
         return "TECHNICAL"
     if "FUNDAMENTAL" in s:

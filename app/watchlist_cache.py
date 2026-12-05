@@ -102,16 +102,5 @@ def get_watchlist(requester: object = None, require_fresh: bool = False) -> pd.D
     except Exception as e:
         logger.warning(f"Failed to restore watchlist from DB: {e}")
 
-    # Fallback default synthetic watchlist for test environments / greenfield setups
-    logger.info("⏳ [WATCHLIST] Watchlist missing or 0 bytes. Generating fallback synthetic 50-stock watchlist...")
-    default_symbols = [
-        "RELIANCE", "TCS", "INFY", "ICICIBANK", "HDFCBANK", "BHARTIARTL", "LT", "ITC", "SBIN", "AXISBANK",
-        "POLYCAB", "DIXON", "BEL", "MCX", "PERSISTENT", "COFORGE", "TRENT", "HAL", "SOLARINDS", "SUPREMEIND",
-        "BALUFORGE", "ICIL", "LOTUSDEV", "MAPMYINDIA", "KAYNES", "DATAPATTERNS", "AMIORG", "ECLERX", "CIPO", "GRAVITA",
-        "DCMSHRIRAM", "NEULANDLAB", "ORIANA", "SULA", "LANDMARK", "SIGACHI", "ROLEXRINGS", "RATEGAIN", "KPRMILL", "HINDWAREAP",
-        "NTPCGREEN", "SWIGGY", "HYUNDAI", "BHARTIHEXA", "BAJAJHFL", "BRAINBEES", "OLAELEC", "SANSTAR", "DEEPMUSTARD", "AKUMS"
-    ]
-    df_fallback = pd.DataFrame({"Stock": default_symbols, "Sector": "General", "Category": "MIDCAP"})
-    registry.put("watchlist", df_fallback)
-    _watchlist_date = current_date
-    return df_fallback.copy()
+    logger.warning("⚠️ [WATCHLIST] Watchlist missing or 0 bytes; refusing synthetic dummy watchlist fallback.")
+    return pd.DataFrame()

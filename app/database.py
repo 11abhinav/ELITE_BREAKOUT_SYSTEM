@@ -3516,7 +3516,7 @@ def save_alert_if_new(
             SELECT id, symbol, entry_price, stop_loss, target_1, alert_date, alert_time, scanner, status, breakout_type
             FROM alerts
             WHERE symbol = %s 
-              AND status IN ('OPEN', 'ACTIVE')
+              AND status IN ('OPEN', 'ACTIVE', 'PARTIAL_WIN_1', 'PARTIAL_WIN_2', 'SELL_REVIEW', 'TRAILING')
               AND is_rejected = FALSE
               AND (
                   COALESCE(UPPER(scanner), '') IN (%s, %s)
@@ -3876,14 +3876,15 @@ def save_alert_if_new(
         inserted = (row is not None) and (row[0] is not None)
         commit_cb()
         success = True
-        if inserted:
-            logger.info(f"✅ [DB_SAVE] Alert for {symbol} ({canonical_scanner}) SUCCESSFULLY SAVED to DB | Entry: ₹{entry_price:.2f} | Score: {score} | Fingerprint: {alert_fingerprint}")
-            alert_id = row[0]
-            base_score_val = kwargs.get('base_score', score or 80)
-        else:
+        if not inserted:
             logger.info(f"🚫 [DB_SAVE] Alert for {symbol} ({scanner or 'EOD'}) SKIPPED — Reason: SAME_DAY_DUPLICATE (Already alerted today on {effective_alert_date})")
             return False, f"Duplicate: Alert already persisted for {symbol} today ({effective_alert_date})", 0.0, 0
 
+        logger.info(f"✅ [DB_SAVE] Alert for {symbol} ({canonical_scanner}) SUCCESSFULLY SAVED to DB | Entry: ₹{entry_price:.2f} | Score: {score} | Fingerprint: {alert_fingerprint}")
+        alert_id = row[0]
+        base_score_val = kwargs.get('base_score', score or 80)
+
+        if True:
             # Record initial NEW_ENTRY event into alert_events
             try:
                 cand_ctx = context or {}
@@ -3944,10 +3945,11 @@ def save_alert_if_new(
             except Exception as oe:
                 logger.error(f"Failed to snapshot alert_outcome for alert {alert_id}: {oe}")
 
-                msg = (
-                    f"{symbol} | {category} | Entry: ₹{entry_price} | "
-                    f"Target: OPEN-ENDED | Stop Loss: NONE | Exit Model: WEALTH_EXIT_V1 | Shadow: WEALTH_EXIT_V2"
-                )
+            msg = (
+                f"{symbol} | {category} | Entry: ₹{entry_price} | "
+                f"Target: ₹{target_1 if target_1 is not None else 'OPEN-ENDED'} | "
+                f"Stop Loss: ₹{stop_loss if stop_loss is not None else 'NONE'}"
+            )
             # Resolve trigger_type from kwargs or context
             cand_ctx = context or {}
             eff_trigger = str(kwargs.get('trigger_type') or cand_ctx.get('trigger_type') or 'SCHEDULED').upper().strip()
@@ -9304,31 +9306,31 @@ def close_position_atomic(
                         now = datetime.now(IST)
                         if alert_id is not None:
                             cur.execute("""
-                                SELECT id, COALESCE(entry_price, current_price), alert_date, scanner FROM alerts
+                                SELECT id, COALESCE(entry_price, current_price), alert_date, scanner, COALESCE(shares_bought, 1.0) FROM alerts
                                 WHERE id = %s
                                   AND symbol = %s
                                   AND scanner IN ('FUNDAMENTAL', 'QUALITY_COMPOUNDER', 'QUALITY_COMPOUNDER_VALUE_V2_FINAL', 'QUALITY_VALUE_RECOVERY', 'QUALITY_VALUE_RECOVERY_WEALTH_V1')
                                   AND record_type = 'ALERT_EVENT'
-                                  AND status IN ('OPEN', 'ACTIVE')
+                                  AND status IN ('OPEN', 'ACTIVE', 'PARTIAL_WIN_1', 'PARTIAL_WIN_2', 'SELL_REVIEW', 'TRAILING')
                             """, (alert_id, symbol))
                             rows_to_close = cur.fetchall() if hasattr(cur, "fetchall") else []
                         elif strategy_id is not None:
                             cur.execute("""
-                                SELECT id, COALESCE(entry_price, current_price), alert_date, scanner FROM alerts
+                                SELECT id, COALESCE(entry_price, current_price), alert_date, scanner, COALESCE(shares_bought, 1.0) FROM alerts
                                 WHERE symbol = %s
                                   AND scanner = %s
                                   AND scanner IN ('FUNDAMENTAL', 'QUALITY_COMPOUNDER', 'QUALITY_COMPOUNDER_VALUE_V2_FINAL', 'QUALITY_VALUE_RECOVERY', 'QUALITY_VALUE_RECOVERY_WEALTH_V1')
                                   AND record_type = 'ALERT_EVENT'
-                                  AND status IN ('OPEN', 'ACTIVE')
+                                  AND status IN ('OPEN', 'ACTIVE', 'PARTIAL_WIN_1', 'PARTIAL_WIN_2', 'SELL_REVIEW', 'TRAILING')
                             """, (symbol, strategy_id))
                             rows_to_close = cur.fetchall() if hasattr(cur, "fetchall") else []
                         else:
                             cur.execute("""
-                                SELECT id, COALESCE(entry_price, current_price), alert_date, scanner FROM alerts
+                                SELECT id, COALESCE(entry_price, current_price), alert_date, scanner, COALESCE(shares_bought, 1.0) FROM alerts
                                 WHERE symbol = %s
                                   AND scanner IN ('FUNDAMENTAL', 'QUALITY_COMPOUNDER', 'QUALITY_COMPOUNDER_VALUE_V2_FINAL', 'QUALITY_VALUE_RECOVERY', 'QUALITY_VALUE_RECOVERY_WEALTH_V1')
                                   AND record_type = 'ALERT_EVENT'
-                                  AND status IN ('OPEN', 'ACTIVE')
+                                  AND status IN ('OPEN', 'ACTIVE', 'PARTIAL_WIN_1', 'PARTIAL_WIN_2', 'SELL_REVIEW', 'TRAILING')
                             """, (symbol,))
                             rows_to_close = cur.fetchall() if hasattr(cur, "fetchall") else []
 
@@ -9348,16 +9350,24 @@ def close_position_atomic(
                         from corporate_actions import adjust_trade_for_corporate_actions
 
                         for r_row in rows_to_close:
-                            if len(r_row) >= 4:
+                            if len(r_row) >= 5:
                                 r_id = r_row[0]
                                 alert_p = float(r_row[1]) if r_row[1] is not None else None
                                 alert_d = r_row[2] if len(r_row) > 2 else None
                                 r_scanner = r_row[3] if len(r_row) > 3 else (strategy_id or "QUALITY_COMPOUNDER")
+                                r_shares = float(r_row[4]) if r_row[4] is not None else 1.0
+                            elif len(r_row) >= 4:
+                                r_id = r_row[0]
+                                alert_p = float(r_row[1]) if r_row[1] is not None else None
+                                alert_d = r_row[2] if len(r_row) > 2 else None
+                                r_scanner = r_row[3] if len(r_row) > 3 else (strategy_id or "QUALITY_COMPOUNDER")
+                                r_shares = 1.0
                             else:
                                 r_id = alert_id
                                 alert_p = float(r_row[0]) if (r_row and r_row[0] is not None) else None
                                 alert_d = r_row[1] if (r_row and len(r_row) > 1) else None
                                 r_scanner = strategy_id or "QUALITY_COMPOUNDER"
+                                r_shares = 1.0
 
                             if alert_p and alert_d:
                                 try:
@@ -9391,7 +9401,7 @@ def close_position_atomic(
                                             pass
                                         continue
                                 final_st = "WIN" if calc_ret >= 0 else "LOSS"
-                                pnl_rs   = round(exit_price - alert_p, 4)
+                                pnl_rs   = round((exit_price - alert_p) * max(r_shares, 0.0), 4)
                                 pnl_pct  = round(calc_ret, 4)
 
                             if r_id is not None:
