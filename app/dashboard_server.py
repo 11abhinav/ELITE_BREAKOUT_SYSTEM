@@ -4122,10 +4122,12 @@ def api_admin_prune_unqualified_universe():
 
         payload = _STOCK_DATA_HEALTH_CACHE.get("payload")
         if not payload:
-            raw_json = restore_stock_data_health_from_db()
-            if raw_json:
-                payload = json.loads(raw_json)
-        if not payload:
+            payload = restore_stock_data_health_from_db()
+        if isinstance(payload, (bytes, bytearray)):
+            payload = json.loads(payload.decode("utf-8"))
+        elif isinstance(payload, str):
+            payload = json.loads(payload)
+        if not isinstance(payload, dict):
             return jsonify({"status": "error", "error": "stock_data_health cache not yet populated; retry in 30s"}), 503
 
         stale_stocks = payload.get("stale_stocks") or []
