@@ -4116,7 +4116,7 @@ def api_admin_prune_unqualified_universe():
     """
     try:
         import pandas as _pd
-        from database import demote_unqualified_universe_symbols, load_canonical_pit_snapshot
+        from database import demote_unqualified_universe_symbols, download_parquet_from_db
         from live_fundamental_scanner import ApprovedUniverseRegistry
         from stock_analyzer import has_qualifying_annual_pit
 
@@ -4124,7 +4124,14 @@ def api_admin_prune_unqualified_universe():
         dry_run = bool(req_json.get("dry_run", False))
 
         approved = sorted(ApprovedUniverseRegistry().approved_symbols or [])
-        snap_df = load_canonical_pit_snapshot(allow_gateway=False)
+        base_data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+        snap_path = os.path.join(base_data_dir, "canonical_pit_rebuilt.parquet")
+        if not os.path.exists(snap_path):
+            try:
+                download_parquet_from_db("canonical_pit_rebuilt", snap_path)
+            except Exception:
+                pass
+        snap_df = _pd.read_parquet(snap_path) if os.path.exists(snap_path) else _pd.DataFrame()
         snap_map = {}
         if snap_df is not None and not snap_df.empty and "symbol" in snap_df.columns:
             for _, row in snap_df.iterrows():
@@ -4132,7 +4139,7 @@ def api_admin_prune_unqualified_universe():
                 if su:
                     snap_map[su] = row
 
-        data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "pit_raw_filings")
+        data_dir = os.path.join(base_data_dir, "pit_raw_filings")
         unqualified = []
         for sym in approved:
             raw_path = os.path.join(data_dir, f"{sym}.json")
