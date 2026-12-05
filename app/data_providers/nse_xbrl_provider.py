@@ -222,9 +222,15 @@ CONTROLLED_TAXONOMY: Dict[str, ControlledMetricTag] = {
         ],
         fallback_tags=[
             "TotalEquity",
+            "TotalShareholdersFunds",
+            "ShareholdersFunds",
+            "CapitalAndReserves",
             "totalEquity",
             "equity",
             "NetWorth",
+            "ReservesAndSurplus",
+            "ShareCapital",
+            "Capital",
             "EquityShareCapital",
         ],
         context_type="INSTANT",
@@ -1723,6 +1729,34 @@ class NseXbrlProvider:
                             "normalization_factor": norm_factor,
                             "displayed_filing_value": tot_b,
                         }
+                    # Special handling for Banking/NBFC Equity: Capital/EquityShareCapital + ReservesAndSurplus
+                    elif tag in ("ReservesAndSurplus", "ShareCapital", "Capital", "EquityShareCapital"):
+                        instant_facts[inst_d]["raw_details"][tag] = m_norm_val
+                        _cap = (
+                            instant_facts[inst_d]["raw_details"].get("EquityShareCapital")
+                            or instant_facts[inst_d]["raw_details"].get("ShareCapital")
+                            or instant_facts[inst_d]["raw_details"].get("Capital")
+                        )
+                        _res = instant_facts[inst_d]["raw_details"].get("ReservesAndSurplus")
+                        if _cap is not None and _res is not None:
+                            _tot_eq = round(float(_cap) + float(_res), 4)
+                            instant_facts[inst_d]["facts"]["total_equity"] = _tot_eq
+                            instant_facts[inst_d]["raw_details"]["total_equity"] = {
+                                "metric": "total_equity",
+                                "tag": "Capital+ReservesAndSurplus",
+                                "is_preferred": False,
+                                "raw_value": val_flt,
+                                "raw_unit": m_raw_unit,
+                                "decimals": decimals,
+                                "normalized_value": _tot_eq,
+                                "normalization_factor": m_norm_factor,
+                                "displayed_filing_value": _tot_eq,
+                            }
+                        else:
+                            existing_is_pref = instant_facts[inst_d]["raw_details"].get(metric, {}).get("is_preferred", False)
+                            if metric not in instant_facts[inst_d]["facts"] or (is_preferred and not existing_is_pref):
+                                instant_facts[inst_d]["facts"][metric] = m_norm_val
+                                instant_facts[inst_d]["raw_details"][metric] = fact_detail
                     else:
                         existing_is_pref = instant_facts[inst_d]["raw_details"].get(metric, {}).get("is_preferred", False)
                         if metric not in instant_facts[inst_d]["facts"] or (is_preferred and not existing_is_pref):

@@ -1490,6 +1490,7 @@ class FinancialFilingWatcher:
 
                 if (
                     not force_backfill
+                    and not is_targeted_symbol
                     and not has_corrupt_or_empty_raw
                     and has_latest_concluded_quarter
                     and not has_stale_or_missing_annual
@@ -1646,6 +1647,12 @@ class FinancialFilingWatcher:
                     if prov_status == "UNCERTIFIED":
                         has_missing_canonical_metrics = True
                         missing_metric_reason = "Canonical snapshot row is UNCERTIFIED"
+                    elif is_bfsi and pd.isna(snap_row.get("roe")):
+                        has_missing_canonical_metrics = True
+                        missing_metric_reason = "Missing ROE for BFSI in canonical snapshot"
+                    elif _missing_5y_cagr and _snap_age_f >= 6.0 and len(sorted_annual_years) < 6:
+                        has_missing_canonical_metrics = True
+                        missing_metric_reason = f"Missing 5Y CAGR with only {len(sorted_annual_years)}/6 annual filings"
                     elif not is_bfsi and pd.isna(snap_row.get("sales_cagr_5y")) and len(sorted_annual_years) >= 6:
                         has_missing_canonical_metrics = True
                         missing_metric_reason = "Missing 5Y Sales CAGR despite 6+ annual filings"
@@ -1667,6 +1674,7 @@ class FinancialFilingWatcher:
                 _allow_heal = (not already_bootstrapped) or is_targeted_symbol
                 needs_bootstrap = (
                     force_backfill
+                    or needs_5y_annual_backfill
                     or has_corrupt_or_empty_raw
                     or (len(sorted_annual_years) == 0 and not is_struct_ineligible)
                     or (freshness not in ("FRESH", "VALID") and _allow_heal)
@@ -1946,6 +1954,7 @@ class FinancialFilingWatcher:
                 if needs_bootstrap:
                     needs_full_history = bool(
                         force_backfill
+                        or needs_5y_annual_backfill
                         or has_corrupt_or_empty_raw
                         or len(sorted_annual_years) == 0
                         or (depth_reason is not None)
