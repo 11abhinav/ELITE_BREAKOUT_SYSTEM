@@ -4105,6 +4105,54 @@ def api_admin_remove_stale_stock():
         return jsonify({"status": "error", "error": str(e), "message": f"Failed to remove {symbol}: {str(e)}"}), 500
 
 
+@app.route("/api/admin/prune_unqualified_universe", methods=["POST"])
+@login_required
+@csrf.exempt
+def api_admin_prune_unqualified_universe():
+    """
+    Data-driven Option 1 enforcement: finds all APPROVED universe symbols lacking >=1 valid
+    FY-end ANNUAL filing with balance-sheet equity, demotes them to PENDING_ANNUAL_HISTORY,
+    and prunes them from cooloff, clean universe JSON, and canonical_pit_rebuilt.
+    """
+    try:
+        from database import demote_unqualified_universe_symbols, restore_pit_raw_bundle_from_db
+        from live_fundamental_scanner import ApprovedUniverseRegistry
+        from stock_analyzer import has_qualifying_annual_pit
+
+        req_json = request.get_json(silent=True) or {}
+        dry_run = bool(req_json.get("dry_run", False))
+
+        try:
+            restore_pit_raw_bundle_from_db()
+        except Exception:
+            pass
+
+        approved = sorted(ApprovedUniverseRegistry().approved_symbols or [])
+        unqualified = [sym for sym in approved if not has_qualifying_annual_pit(sym)]
+
+        if dry_run:
+            return jsonify({
+                "status": "success",
+                "dry_run": True,
+                "approved_checked": len(approved),
+                "unqualified_count": len(unqualified),
+                "unqualified_symbols": unqualified,
+            })
+
+        res = demote_unqualified_universe_symbols(unqualified)
+        _invalidate_all_stock_data_health_caches()
+        return jsonify({
+            "status": "success",
+            "dry_run": False,
+            "approved_checked": len(approved),
+            "unqualified_count": len(unqualified),
+            "data": res,
+        })
+    except Exception as e:
+        logger.exception(f"[API_PRUNE_UNQUALIFIED_UNIVERSE] Error: {e}")
+        return jsonify({"status": "error", "error": str(e)}), 500
+
+
 
 @app.route("/admin/export/table/<table_name>")
 @app.route("/admin/export/<table>")

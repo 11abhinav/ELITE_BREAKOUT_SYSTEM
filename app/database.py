@@ -14811,8 +14811,8 @@ def _ensure_approved_universe_table() -> bool:
 
 
 def get_dynamic_approved_universe() -> dict:
-    """Return dynamic approved, quarantined, and pending symbol sets from approved_universe."""
-    out = {"approved": set(), "quarantined": set(), "pending": set()}
+    """Return dynamic approved, quarantined, pending, and pending_annual symbol sets from approved_universe."""
+    out = {"approved": set(), "quarantined": set(), "pending": set(), "pending_annual": set()}
     if not _ensure_approved_universe_table():
         return out
     try:
@@ -14828,6 +14828,9 @@ def get_dynamic_approved_universe() -> dict:
                         out["approved"].add(sym)
                     elif status == "QUARANTINED":
                         out["quarantined"].add(sym)
+                    elif status == "PENDING_ANNUAL_HISTORY":
+                        out["pending_annual"].add(sym)
+                        out["pending"].add(sym)
                     else:
                         out["pending"].add(sym)
     except Exception as e:
@@ -14878,6 +14881,96 @@ def upsert_approved_universe_entries(entries: list) -> bool:
     except Exception as e:
         logger.error(f"Failed to upsert approved_universe entries: {e}")
         return False
+
+
+def demote_unqualified_universe_symbols(
+    symbols: list,
+    reason: str = "Option 1 Gate: Awaiting >=1 Annual/Balance Sheet filing",
+) -> dict:
+    """
+    Demote non-qualifying symbols out of APPROVED universe into PENDING_ANNUAL_HISTORY:
+    1. Upserts PENDING_ANNUAL_HISTORY in approved_universe DB.
+    2. Clears any stale cooloff entries in stock_cooloff_status.
+    3. Removes them from certified_clean_universe_886.json if present.
+    4. Prunes them from canonical_pit_rebuilt.parquet and syncs to DB parquet_cache.
+    """
+    clean_syms = sorted({str(s or "").strip().upper() for s in (symbols or []) if str(s or "").strip()})
+    result = {"demoted": [], "cooloff_cleared": 0, "json_removed": 0, "snapshot_removed": 0}
+    if not clean_syms:
+        return result
+
+    entries = [
+        {"symbol": sym, "exchange": "NSE", "status": "PENDING_ANNUAL_HISTORY", "reason": reason}
+        for sym in clean_syms
+    ]
+    if upsert_approved_universe_entries(entries):
+        result["demoted"] = clean_syms
+
+    # Clear cooloff rows so demoted symbols don't pollute stale/cooloff metrics
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM stock_cooloff_status WHERE UPPER(symbol) = ANY(%s)", (clean_syms,))
+                result["cooloff_cleared"] = cur.rowcount or 0
+            conn.commit()
+    except Exception as _ce:
+        logger.warning(f"[demote_unqualified_universe_symbols] cooloff cleanup notice: {_ce}")
+
+    # Remove from certified_clean_universe_886.json atomically if present
+    try:
+        import json as _json
+        clean_json_path = os.path.join(DATA_DIR, "certified_clean_universe_886.json")
+        if os.path.exists(clean_json_path):
+            with open(clean_json_path, "r", encoding="utf-8") as _jf:
+                jdata = _json.load(_jf)
+            orig_list = [str(x).strip().upper() for x in (jdata.get("symbols") or []) if x]
+            demote_set = set(clean_syms)
+            new_list = [x for x in orig_list if x not in demote_set]
+            removed_cnt = len(orig_list) - len(new_list)
+            if removed_cnt > 0:
+                jdata["symbols"] = new_list
+                tmp_path = clean_json_path + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as _tf:
+                    _json.dump(jdata, _tf, indent=2)
+                os.replace(tmp_path, clean_json_path)
+                result["json_removed"] = removed_cnt
+    except Exception as _je:
+        logger.warning(f"[demote_unqualified_universe_symbols] JSON cleanup notice: {_je}")
+
+    # Prune from canonical_pit_rebuilt.parquet and upload updated snapshot to DB parquet_cache
+    try:
+        snap_path = os.path.join(DATA_DIR, "canonical_pit_rebuilt.parquet")
+        if not os.path.exists(snap_path):
+            try:
+                download_parquet_from_db("canonical_pit_rebuilt", snap_path)
+            except Exception:
+                pass
+        if os.path.exists(snap_path):
+            snap_df = pd.read_parquet(snap_path)
+            if snap_df is not None and not snap_df.empty and "symbol" in snap_df.columns:
+                demote_set = set(clean_syms)
+                sym_upper = snap_df["symbol"].astype(str).str.strip().str.upper()
+                before_n = len(snap_df)
+                snap_df = snap_df[~sym_upper.isin(demote_set)].reset_index(drop=True)
+                removed_snap = before_n - len(snap_df)
+                if removed_snap > 0:
+                    tmp_pq = snap_path + ".tmp"
+                    snap_df.to_parquet(tmp_pq, index=False)
+                    os.replace(tmp_pq, snap_path)
+                    result["snapshot_removed"] = removed_snap
+                    try:
+                        upload_parquet_to_db("canonical_pit_rebuilt", snap_path)
+                    except Exception as _ue:
+                        logger.warning(f"[demote_unqualified_universe_symbols] snapshot upload notice: {_ue}")
+    except Exception as _se:
+        logger.warning(f"[demote_unqualified_universe_symbols] snapshot cleanup notice: {_se}")
+
+    logger.info(
+        f"🧹 [UNIVERSE PRUNE] Demoted {len(result['demoted'])} symbols to PENDING_ANNUAL_HISTORY "
+        f"(cooloff_cleared={result['cooloff_cleared']}, json_removed={result['json_removed']}, "
+        f"snapshot_removed={result['snapshot_removed']}): {result['demoted'][:25]}"
+    )
+    return result
 
 
 def seed_approved_universe_from_json(clean_symbols: set, quarantined_symbols: set) -> bool:

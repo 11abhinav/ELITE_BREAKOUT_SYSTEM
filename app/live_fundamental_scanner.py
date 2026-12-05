@@ -385,7 +385,7 @@ class ApprovedUniverseRegistry:
                     self.clean_symbols.update(dyn["approved"])
                 if dyn.get("quarantined"):
                     self.quarantined_symbols.update(dyn["quarantined"])
-                self.clean_symbols -= self.quarantined_symbols
+                self.clean_symbols -= (self.quarantined_symbols | set(dyn.get("pending_annual") or ()))
         except Exception as e_du:
             logger.debug(f"Dynamic approved_universe merge notice: {e_du}")
 

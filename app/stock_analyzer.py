@@ -494,6 +494,39 @@ def _collect_daily_qualifying_symbols() -> dict:
     return qualifying
 
 
+def has_qualifying_annual_pit(sym_u: str, base_dir: str = None) -> bool:
+    """Option 1 Onboarding Gate: Require >= 1 valid FY-end ANNUAL filing with balance-sheet equity."""
+    proj_base = base_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pit_file = os.path.join(proj_base, "data", "pit_raw_filings", f"{str(sym_u or '').strip().upper()}.json")
+    if not os.path.exists(pit_file):
+        return False
+    try:
+        with open(pit_file, "r", encoding="utf-8") as pf:
+            pdata = json.load(pf)
+        records = (
+            pdata if isinstance(pdata, list)
+            else (pdata.get("records") or (pdata.get("annual") or []) + (pdata.get("quarterly") or []))
+            if isinstance(pdata, dict) else []
+        )
+        for r in records:
+            if not isinstance(r, dict):
+                continue
+            stype = str(r.get("statement_type") or "").strip().upper()
+            pend = str(r.get("period_end_date") or r.get("period_end") or "").strip()
+            if stype != "ANNUAL":
+                continue
+            # Reject mislabeled interim periods (e.g. -06-30 / -09-30 tagged ANNUAL)
+            if pend and not (pend.endswith("-03-31") or pend.endswith("-12-31")):
+                continue
+            has_bs = (r.get("total_equity") is not None) or (r.get("roce") is not None) or (r.get("roe") is not None)
+            has_pl = (r.get("operating_profit") is not None) or (r.get("ebit") is not None) or (r.get("net_profit") is not None)
+            if has_bs and has_pl:
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def onboard_qualifying_candidates(max_candidates: int = None, newly_added_master: set = None) -> dict:
     """
     Daily IPO / New Stock Onboarding Gate:
@@ -655,19 +688,7 @@ def onboard_qualifying_candidates(max_candidates: int = None, newly_added_master
         _proj_base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
         def _has_valid_pit_raw(sym_u: str) -> bool:
-            pit_file = os.path.join(_proj_base, "data", "pit_raw_filings", f"{sym_u}.json")
-            if not os.path.exists(pit_file):
-                return False
-            try:
-                with open(pit_file, "r", encoding="utf-8") as pf:
-                    pdata = json.load(pf)
-                if isinstance(pdata, list):
-                    return any(isinstance(r, dict) and (r.get("period_end_date") or r.get("statement_type")) for r in pdata)
-                if isinstance(pdata, dict):
-                    return bool(pdata.get("quarterly") or pdata.get("annual") or pdata.get("records"))
-                return False
-            except Exception:
-                return False
+            return has_qualifying_annual_pit(sym_u, base_dir=_proj_base)
 
         def _promote_approved_batch(batch_syms: list) -> None:
             newly_ok = []
@@ -748,14 +769,28 @@ def onboard_qualifying_candidates(max_candidates: int = None, newly_added_master
         # Flush any buffered + tail-end symbols once at the end (handles runs < ONBOARD_SYNC_CUTOFF cleanly)
         _promote_approved_batch(pending_promote_buf + missing_pit_syms)
         no_filing_syms = []
+        pending_annual_syms = []
         for sym in filing_candidates:
             if sym in promoted_set:
                 continue
             ex = qualifying_map.get(sym, "NSE")
-            no_filing_syms.append(sym)
-            summary["data_insufficient"].append(sym)
-            db_entries.append({"symbol": sym, "exchange": ex, "status": "DATA_INSUFFICIENT", "reason": "Exchange filings not yet available"})
+            pit_exists = os.path.exists(os.path.join(_proj_base, "data", "pit_raw_filings", f"{sym}.json"))
+            if pit_exists:
+                pending_annual_syms.append(sym)
+                summary["pending"].append(sym)
+                db_entries.append({
+                    "symbol": sym,
+                    "exchange": ex,
+                    "status": "PENDING_ANNUAL_HISTORY",
+                    "reason": "Option 1 Gate: Awaiting >=1 Annual/Balance Sheet filing for Fundamental scanners",
+                })
+            else:
+                no_filing_syms.append(sym)
+                summary["data_insufficient"].append(sym)
+                db_entries.append({"symbol": sym, "exchange": ex, "status": "DATA_INSUFFICIENT", "reason": "Exchange filings not yet available"})
 
+        if pending_annual_syms:
+            logger.info(f"⏳ [UNIVERSE ONBOARDING] Gate 3 (Awaiting >=1 Annual/Balance Sheet Filing) PENDING_ANNUAL_HISTORY ({len(pending_annual_syms)}): {pending_annual_syms[:25]}")
         if no_filing_syms:
             logger.info(f"⚠️ [UNIVERSE ONBOARDING] Gate 3 (No Exchange Filings Yet) DATA_INSUFFICIENT ({len(no_filing_syms)}): {no_filing_syms[:25]}")
 
