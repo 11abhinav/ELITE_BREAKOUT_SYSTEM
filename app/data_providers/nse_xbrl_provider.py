@@ -285,16 +285,14 @@ CONTROLLED_TAXONOMY: Dict[str, ControlledMetricTag] = {
         preferred_tags=[
             "NumberOfSharesOutstanding",
             "NumberOfEquitySharesOutstanding",
+            "NumberOfEquityShares",
             "WeightedAverageNumberOfEquitySharesUsedInCalculatingBasicEarningsPerShare",
             "WeightedAverageNumberOfSharesOutstandingBasic",
             "WeightedAverageNumberOfEquitySharesOutstanding",
-            "EquityShareCapital",
-            "PaidUpEquityShareCapital",
         ],
         fallback_tags=[
             "numberOfShares",
             "sharesOutstanding",
-            "equityShareCapital",
             "WeightedAverageNumberOfSharesOutstandingDiluted",
         ],
         context_type="INSTANT",
@@ -1658,6 +1656,8 @@ class NseXbrlProvider:
                 is_fallback = tag in c_spec.fallback_tags
                 if not (is_preferred or is_fallback):
                     continue
+                if c_spec.unit_type == "SHARES" and "INR" in str(unit_ref or "").upper():
+                    continue
 
                 m_norm_val = round(val_flt, 4) if c_spec.unit_type == "SHARES" else norm_val
                 m_raw_unit = "SHARES" if c_spec.unit_type == "SHARES" else raw_unit
@@ -1730,7 +1730,7 @@ class NseXbrlProvider:
                             "displayed_filing_value": tot_b,
                         }
                     # Special handling for Banking/NBFC Equity: Capital/EquityShareCapital + ReservesAndSurplus
-                    elif tag in ("ReservesAndSurplus", "ShareCapital", "Capital", "EquityShareCapital"):
+                    elif metric == "total_equity" and tag in ("ReservesAndSurplus", "ShareCapital", "Capital", "EquityShareCapital"):
                         instant_facts[inst_d]["raw_details"][tag] = m_norm_val
                         _cap = (
                             instant_facts[inst_d]["raw_details"].get("EquityShareCapital")

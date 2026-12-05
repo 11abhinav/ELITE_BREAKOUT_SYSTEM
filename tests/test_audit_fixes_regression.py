@@ -55,3 +55,82 @@ def test_data_health_gate_accepts_lowercase_columns():
     status, reason = DataHealthGate.check_health("INFY", df)
     assert status == DataHealthStatus.GREEN
     assert reason is None
+
+
+def test_nse_xbrl_banking_capital_plus_reserves_and_shares(tmp_path):
+    from app.data_providers.nse_xbrl_provider import NseXbrlProvider
+
+    xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance"
+                xmlns:in-bse-fin="http://www.bseindia.com/xbrl/fin/2020-03-31/in-bse-fin">
+      <xbrli:context id="C_DUR">
+        <xbrli:entity><xbrli:identifier scheme="http://www.nseindia.com">BANDHANBNK</xbrli:identifier></xbrli:entity>
+        <xbrli:period>
+          <xbrli:startDate>2025-04-01</xbrli:startDate>
+          <xbrli:endDate>2026-03-31</xbrli:endDate>
+        </xbrli:period>
+      </xbrli:context>
+      <xbrli:context id="C_INST">
+        <xbrli:entity><xbrli:identifier scheme="http://www.nseindia.com">BANDHANBNK</xbrli:identifier></xbrli:entity>
+        <xbrli:period>
+          <xbrli:instant>2026-03-31</xbrli:instant>
+        </xbrli:period>
+      </xbrli:context>
+      <xbrli:unit id="INR"><xbrli:measure>iso4217:INR</xbrli:measure></xbrli:unit>
+      <xbrli:unit id="Shares"><xbrli:measure>xbrli:shares</xbrli:measure></xbrli:unit>
+      <in-bse-fin:RevenueFromOperations contextRef="C_DUR" unitRef="INR" decimals="-7">200000000000</in-bse-fin:RevenueFromOperations>
+      <in-bse-fin:ProfitLossForPeriod contextRef="C_DUR" unitRef="INR" decimals="-7">25000000000</in-bse-fin:ProfitLossForPeriod>
+      <in-bse-fin:EquityShareCapital contextRef="C_INST" unitRef="INR" decimals="-7">16100000000</in-bse-fin:EquityShareCapital>
+      <in-bse-fin:ReservesAndSurplus contextRef="C_INST" unitRef="INR" decimals="-7">200000000000</in-bse-fin:ReservesAndSurplus>
+      <in-bse-fin:NumberOfEquityShares contextRef="C_INST" unitRef="Shares" decimals="0">1610970000</in-bse-fin:NumberOfEquityShares>
+    </xbrli:xbrl>
+    """
+    xml_file = tmp_path / "bandhan.xml"
+    xml_file.write_bytes(xml)
+    prov = NseXbrlProvider()
+    recs = prov.parse_xbrl_document(str(xml_file), "BANDHANBNK", "STANDALONE", "2026-05-15", "TEST_ID")
+    assert len(recs) == 1
+    rec = recs[0]
+    assert rec.total_equity == 21610.0  # 1610 + 20000 Cr (Capital + ReservesAndSurplus)
+    assert rec.shares_outstanding == 1610970000.0  # Preserved in raw shares, NOT divided by 1e7
+
+
+def test_close_position_atomic_allows_partial_win_and_scales_pnl(monkeypatch):
+    from unittest.mock import patch
+    from app import database
+
+    executed_sql = []
+
+    class FakeCursor:
+        def __init__(self):
+            self.rowcount = 1
+        def execute(self, sql, params=None):
+            executed_sql.append((sql, params))
+        def fetchall(self):
+            return [(101, 100.0, "2026-01-01", "QUALITY_COMPOUNDER", 10.0)]
+        def fetchone(self):
+            return None
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+        def commit(self):
+            pass
+        def rollback(self):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
+
+    with patch.object(database, "get_connection", return_value=FakeConn()):
+        ok = database.close_position_atomic("INFY", 120.0, "TARGET_HIT", alert_id=101, strategy_id="QUALITY_COMPOUNDER")
+    assert ok is True
+    update_sql, update_params = next((s, p) for s, p in executed_sql if "UPDATE alerts" in s)
+    assert "PARTIAL_WIN_1" in update_sql
+    assert update_params[5] == 200.0  # (120 - 100) * 10 shares
+
