@@ -151,7 +151,9 @@ def evaluate_wealth_symbol(symbol: str, df: pd.DataFrame, fund_data: dict = None
     if is_qualified:
         reasons.append(f"Wealth Engine Qualified ({', '.join(buckets)})")
     else:
-        reasons.append(f"Lacks Wealth Engine Setup (ROCE {roce:.1f}%, D/E {debt_equity:.2f})")
+        _r_str = f"{roce:.1f}%" if roce is not None else "N/A"
+        _de_str = f"{debt_equity:.2f}" if debt_equity is not None else "N/A"
+        reasons.append(f"Lacks Wealth Engine Setup (ROCE {_r_str}, D/E {_de_str})")
 
     from sl_target_helper import compute_sl_and_target
     atr_val = float(latest.get("ATR", close_price * 0.025)) if "ATR" in ticker.columns else (close_price * 0.025)
@@ -792,6 +794,7 @@ def determine_portfolio_bucket(r, nifty_dist_52w: float):
         if check_core_compounder_rules(score, mcap, roce, roe, de, is_fin):
             buckets.append("Core")
 
+        res_bucket = None
         if check_growth_multiplier_rules(score, mcap, yoy_sales, yoy_profit, rs_6m, dist_52w):
             buckets.append("Growth")
 
@@ -1684,7 +1687,7 @@ def evaluate_open_positions(portfolio_df, portfolio_dict):
             math.isfinite(cmp) and
             cmp > 0 and
             not used_fallback and
-            data_quality != "STALE_INTRADAY" and
+            data_quality not in ("STALE_INTRADAY", "DATA_STALE") and
             has_genuine_prev_close and
             (abs(cmp - prev_close) / prev_close <= 0.50)
         )
@@ -3515,6 +3518,7 @@ def run_wealth_intraday_update(is_test_mode=False, write_health=True, is_eod=Fal
                             from database import close_position_atomic
                             close_position_atomic(symbol, cmp, exit_reason, position_source=p_source, alert_id=alert_id, strategy_id=scanner)
 
+                port_map = {}
                 if not portfolio_df.empty:
                     for col in ["Hold_Score", "hold_trend", "Exit_Code", "Exit_Reason"]:
                         if col not in portfolio_df.columns:
@@ -3573,11 +3577,6 @@ def run_wealth_intraday_update(is_test_mode=False, write_health=True, is_eod=Fal
                             today_alerts=today_buys, total_count=len(wealth_df),
                             duration_seconds=duration_sec
                         )
-                    try:
-                        from database import complete_scanner_execution_run
-                        complete_scanner_execution_run(run_ctx)
-                    except Exception:
-                        pass
                 except Exception as _e:
                     logger.error(f"❌ [WEALTH_ENGINE] Error in bg_db_sync_intraday: {_e}", exc_info=True)
 

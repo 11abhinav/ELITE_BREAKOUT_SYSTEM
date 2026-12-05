@@ -172,9 +172,7 @@ CONTROLLED_TAXONOMY: Dict[str, ControlledMetricTag] = {
         fallback_tags=[
             "ProfitLoss",
             "netProfitLossForPeriod",
-            "profitBeforeTax",
             "netProfit",
-            "ProfitLossBeforeTax",
             "NetProfitLossAfterTax",
             "ProfitAfterTax",
             "NetProfitForPeriod",
@@ -209,8 +207,6 @@ CONTROLLED_TAXONOMY: Dict[str, ControlledMetricTag] = {
             "OperatingProfit",
         ],
         fallback_tags=[
-            "ProfitBeforeExceptionalItemsAndTax",
-            "ProfitBeforeTax",
             "ebit",
             "operatingProfit",
         ],
@@ -226,7 +222,6 @@ CONTROLLED_TAXONOMY: Dict[str, ControlledMetricTag] = {
         ],
         fallback_tags=[
             "TotalEquity",
-            "EquityAndLiabilities",
             "totalEquity",
             "equity",
             "NetWorth",
@@ -1424,7 +1419,7 @@ class NseXbrlProvider:
         try:
             resp = self.session.get(xbrl_url, headers=_HEADERS, timeout=10)
             if resp.status_code == 200 and resp.content:
-                tmp_p = f"{local_path}.tmp.{os.getpid()}"
+                tmp_p = f"{local_path}.tmp.{os.getpid()}_{threading.get_ident()}"
                 with open(tmp_p, "wb") as f_out:
                     f_out.write(resp.content)
                 os.replace(tmp_p, local_path)
@@ -1445,7 +1440,7 @@ class NseXbrlProvider:
             if get_scraper_api_key():
                 s_resp = fetch_via_scraperapi(xbrl_url, timeout=8, country_code="in")
                 if s_resp is not None and s_resp.status_code == 200 and s_resp.content:
-                    tmp_p = f"{local_path}.tmp.{os.getpid()}"
+                    tmp_p = f"{local_path}.tmp.{os.getpid()}_{threading.get_ident()}"
                     with open(tmp_p, "wb") as f_out:
                         f_out.write(s_resp.content)
                     os.replace(tmp_p, local_path)
@@ -1658,8 +1653,13 @@ class NseXbrlProvider:
                 if not (is_preferred or is_fallback):
                     continue
 
+                m_norm_val = round(val_flt, 4) if c_spec.unit_type == "SHARES" else norm_val
+                m_raw_unit = "SHARES" if c_spec.unit_type == "SHARES" else raw_unit
+                m_norm_factor = 1.0 if c_spec.unit_type == "SHARES" else norm_factor
+                m_disp_val = round(val_flt, 4) if c_spec.unit_type == "SHARES" else disp_val
+
                 # Check sign convention
-                if not c_spec.allow_negative and norm_val < 0:
+                if not c_spec.allow_negative and m_norm_val < 0:
                     continue
 
                 fact_detail = {
@@ -1667,11 +1667,11 @@ class NseXbrlProvider:
                     "tag": tag,
                     "is_preferred": is_preferred,
                     "raw_value": val_flt,
-                    "raw_unit": raw_unit,
+                    "raw_unit": m_raw_unit,
                     "decimals": decimals,
-                    "normalized_value": norm_val,
-                    "normalization_factor": norm_factor,
-                    "displayed_filing_value": disp_val,
+                    "normalized_value": m_norm_val,
+                    "normalization_factor": m_norm_factor,
+                    "displayed_filing_value": m_disp_val,
                 }
 
                 if c_spec.context_type in ("PERIOD", "ANNUAL"):
@@ -1695,7 +1695,7 @@ class NseXbrlProvider:
                     # Preferred tag overwrites fallback; otherwise first one seen sticks
                     existing_is_pref = period_facts[key]["raw_details"].get(metric, {}).get("is_preferred", False)
                     if metric not in period_facts[key]["facts"] or (is_preferred and not existing_is_pref):
-                        period_facts[key]["facts"][metric] = norm_val
+                        period_facts[key]["facts"][metric] = m_norm_val
                         period_facts[key]["raw_details"][metric] = fact_detail
 
                 elif c_spec.context_type == "INSTANT" and c["period_type"] == "INSTANT" and c["instant"]:
@@ -1726,7 +1726,7 @@ class NseXbrlProvider:
                     else:
                         existing_is_pref = instant_facts[inst_d]["raw_details"].get(metric, {}).get("is_preferred", False)
                         if metric not in instant_facts[inst_d]["facts"] or (is_preferred and not existing_is_pref):
-                            instant_facts[inst_d]["facts"][metric] = norm_val
+                            instant_facts[inst_d]["facts"][metric] = m_norm_val
                             instant_facts[inst_d]["raw_details"][metric] = fact_detail
 
         # 5. Build validated RawFinancialRecord instances
@@ -1736,8 +1736,15 @@ class NseXbrlProvider:
             raw_d = dict(data["raw_details"])
             inst_d = instant_facts.get(p_end, {})
 
-            te = inst_d.get("facts", {}).get("total_equity") or f.get("total_equity")
-            td = inst_d.get("facts", {}).get("total_debt") or f.get("total_debt")
+            te = inst_d.get("facts", {}).get("total_equity")
+            if te is None:
+                te = f.get("total_equity")
+            td = inst_d.get("facts", {}).get("total_debt")
+            if td is None:
+                td = f.get("total_debt")
+            sh_out = inst_d.get("facts", {}).get("shares_outstanding")
+            if sh_out is None:
+                sh_out = f.get("shares_outstanding")
 
             if "total_equity" in inst_d.get("raw_details", {}):
                 raw_d["total_equity"] = inst_d["raw_details"]["total_equity"]
@@ -1767,6 +1774,7 @@ class NseXbrlProvider:
                 ebit=f.get("ebit"),
                 capital_employed=cap_emp,
                 eps=f.get("eps"),
+                shares_outstanding=sh_out,
                 unit="cr",
                 currency="INR",
                 availability_date=filing_date,

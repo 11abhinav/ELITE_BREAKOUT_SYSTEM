@@ -171,7 +171,7 @@ class ScannerDataGateway:
 
         with _GATEWAY_LOCK:
             if _GATEWAY_CACHE is not None and p_mtime == _GATEWAY_PATH_MTIME and v_mtime == _GATEWAY_VAL_MTIME:
-                return _GATEWAY_CACHE
+                return _GATEWAY_CACHE.copy(deep=False)
 
         df = None
         if os.path.exists(path):
@@ -209,7 +209,11 @@ class ScannerDataGateway:
 
         val_records = self.validated_cache.get_all_validated_records()
         if not val_records:
-            return df
+            with _GATEWAY_LOCK:
+                _GATEWAY_CACHE = df
+                _GATEWAY_PATH_MTIME = os.path.getmtime(path) if (path and os.path.exists(path)) else 0.0
+                _GATEWAY_VAL_MTIME = os.path.getmtime(val_path) if (val_path and os.path.exists(val_path)) else 0.0
+            return df.copy(deep=False)
 
         overlay_count = 0
         updated_cells = 0
@@ -231,35 +235,14 @@ class ScannerDataGateway:
                         updated_cells += 1
                     overlay_count += 1
 
-        logger.info(f"⚡ [GATEWAY] Applied {overlay_count} validated overlay metrics for {len(val_records)} symbols (new/updated cells: {updated_cells}).")
-
-        # Materialize single source of truth to disk and PostgreSQL DB cache
-        if updated_cells > 0 and path and os.path.exists(path):
-            try:
-                tmp_p = f"{path}.tmp.{os.getpid()}"
-                df.to_parquet(tmp_p, index=False)
-                os.replace(tmp_p, path)
-                try:
-                    from app.database import upload_parquet_to_db, clear_canonical_snapshot_cache
-                except ImportError:
-                    from database import upload_parquet_to_db, clear_canonical_snapshot_cache
-                clear_canonical_snapshot_cache()
-                threading.Thread(
-                    target=upload_parquet_to_db,
-                    args=("canonical_pit_rebuilt", path),
-                    name="GatewayDbSync",
-                    daemon=True
-                ).start()
-                logger.info(f"💾 [GATEWAY] Materialized {updated_cells} updated cells to disk ({path}) and queued async PostgreSQL DB sync.")
-            except Exception as _sync_err:
-                logger.debug(f"[GATEWAY] Sync note: {_sync_err}")
+        logger.info(f"⚡ [GATEWAY] Applied {overlay_count} validated overlay metrics for {len(val_records)} symbols in RAM (updated cells: {updated_cells}).")
 
         with _GATEWAY_LOCK:
             _GATEWAY_CACHE = df
             _GATEWAY_PATH_MTIME = os.path.getmtime(path) if (path and os.path.exists(path)) else 0.0
             _GATEWAY_VAL_MTIME = os.path.getmtime(val_path) if (val_path and os.path.exists(val_path)) else 0.0
 
-        return df
+        return df.copy(deep=False)
 
     def get_data(
         self,

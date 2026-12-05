@@ -624,6 +624,7 @@ def check_pit_freshness(
     latest_quarterly_period: Any = None,
     enforce_quarterly: bool = False,
     is_half_yearly: bool = False,
+    allow_manifest_override: bool = False,
 ) -> IntegrityResult:
     """
     Validates that the latest annual filing in the PIT dataset is recent enough
@@ -699,20 +700,20 @@ def check_pit_freshness(
 
     # ── Layer 1: Annual staleness check ──
     if staleness_years > max_staleness_years:
-        # Cross-check authoritative raw filings manifest before blocking:
-        # pit_fundamentals_v1.parquet can lag behind exchange XBRL/PDF ingestion
-        # for symbols whose legacy Screener rows stopped years earlier.
-        manifest_dt = _get_manifest_latest_annual(symbol)
-        if manifest_dt is not None and manifest_dt > latest_dt:
-            manifest_staleness_days = (scan_date - manifest_dt).days
-            manifest_staleness_years = manifest_staleness_days / 365.25
-            if manifest_staleness_years <= max_staleness_years:
-                logger.info(
-                    f"[PIT_STALENESS_MANIFEST_OVERRIDE] {symbol}: parquet latest_annual={latest_dt} "
-                    f"({staleness_years:.1f}Y), but raw filings manifest has fresh annual={manifest_dt} "
-                    f"({manifest_staleness_years:.1f}Y <= {max_staleness_years}Y). Allowing."
-                )
-                latest_dt = manifest_dt
+        if allow_manifest_override:
+            manifest_dt = _get_manifest_latest_annual(symbol)
+            if manifest_dt is not None and manifest_dt > latest_dt:
+                manifest_staleness_days = (scan_date - manifest_dt).days
+                manifest_staleness_years = manifest_staleness_days / 365.25
+                if manifest_staleness_years <= max_staleness_years:
+                    logger.info(
+                        f"[PIT_STALENESS_MANIFEST_OVERRIDE] {symbol}: parquet latest_annual={latest_dt} "
+                        f"({staleness_years:.1f}Y), but raw filings manifest has fresh annual={manifest_dt} "
+                        f"({manifest_staleness_years:.1f}Y <= {max_staleness_years}Y). Allowing."
+                    )
+                    latest_dt = manifest_dt
+                    staleness_days = manifest_staleness_days
+                    staleness_years = manifest_staleness_years
                 staleness_days = manifest_staleness_days
                 staleness_years = manifest_staleness_years
                 detail["latest_annual_period"] = str(latest_dt)
@@ -2908,8 +2909,12 @@ def reconcile_alerts_outbox_materialization(
         df_pq = df_pq[valid_mask]
 
     # Find DB alerts missing from Parquet
-    pq_alert_ids = set(df_pq["alert_id"].dropna()) if "alert_id" in df_pq.columns else set()
-    missing_from_pq = [r for r in db_alerts if r["alert_id"] not in pq_alert_ids]
+    if "alert_id" in df_pq.columns:
+        pq_alert_ids = set(df_pq["alert_id"].dropna())
+        missing_from_pq = [r for r in db_alerts if r["alert_id"] not in pq_alert_ids]
+    else:
+        pq_keys = set(zip(df_pq["symbol"], df_pq["scanner"], df_pq["run_id"]))
+        missing_from_pq = [r for r in db_alerts if (r["symbol"], r["scanner"], r["run_id"]) not in pq_keys]
 
     materialized_repaired = 0
     if missing_from_pq or orphans_pruned > 0:
@@ -2929,10 +2934,12 @@ def reconcile_alerts_outbox_materialization(
 
     # Mark pending rows in DB outbox as materialized
     if pending_db_alerts:
+        from zoneinfo import ZoneInfo as _ZI
         with sqlite3.connect(alerts_db_path, timeout=30.0) as conn:
             conn.execute(
-                "UPDATE buy_alerts_journal SET materialized_to_parquet = 1, materialized_at = ? WHERE materialized_to_parquet = 0",
-                (datetime.now().isoformat(),)
+                "UPDATE buy_alerts_journal SET materialized_to_parquet = 1, materialized_at = ? "
+                "WHERE materialized_to_parquet = 0 AND status = 'COMMITTED'",
+                (datetime.now(_ZI("Asia/Kolkata")).isoformat(),)
             )
             conn.commit()
 

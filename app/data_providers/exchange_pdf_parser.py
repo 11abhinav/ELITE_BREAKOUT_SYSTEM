@@ -1096,8 +1096,10 @@ class ExchangePdfParser:
                     s_resp = fetch_via_scraperapi(pdf_url, timeout=(40 if is_result else 18), country_code="in")
                     if s_resp is not None and s_resp.status_code == 200 and s_resp.content and s_resp.content.startswith(b"%PDF"):
                         if len(s_resp.content) <= ceiling_bytes and b"%%EOF" in s_resp.content[-2048:]:
-                            with open(cache_path, "wb") as f_out:
+                            _tmp_pdf = f"{cache_path}.tmp.{os.getpid()}_{threading.get_ident()}"
+                            with open(_tmp_pdf, "wb") as f_out:
                                 f_out.write(s_resp.content)
+                            os.replace(_tmp_pdf, cache_path)
                             logger.info(f"✅ [PDF:SCRAPERAPI] Downloaded exchange PDF {base_name} ({len(s_resp.content)} bytes, is_result={is_result})")
                             return s_resp.content
                         elif len(s_resp.content) > ceiling_bytes:

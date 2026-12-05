@@ -409,14 +409,14 @@ class InstrumentedLock:
         self.max_hold_seconds = 0.0
         self.contention_events_count = 0
         self._stats_lock = threading.Lock()
-        self._acquire_time = 0.0
+        self._acquire_local = threading.local()
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
         wait_start = time.time()
         acquired = self.lock.acquire(blocking=blocking, timeout=timeout)
         if acquired:
             wait_time = time.time() - wait_start
-            self._acquire_time = time.time()
+            self._acquire_local.ts = time.time()
             
             from config import LOCK_WAIT_WARNING_SECONDS
             with self._stats_lock:
@@ -432,7 +432,7 @@ class InstrumentedLock:
         return acquired
 
     def release(self):
-        hold_time = time.time() - getattr(self, "_acquire_time", time.time())
+        hold_time = time.time() - getattr(self._acquire_local, "ts", time.time())
         self.lock.release()
         
         from config import LOCK_HOLD_WARNING_SECONDS
@@ -715,14 +715,6 @@ def verify_watchlist_is_pristine() -> bool:
                 return False
             logger.exception(f"❌ Daily Builder rebuild FAILED: {e}")
             return False
-        
-        # STEP 4: Verify fresh data was created
-        if is_disk_fresh():
-            logger.info(f"✅ [NEW] Fresh watchlist created for {today_str}. Ready to scan.")
-            return True
-        else:
-            logger.error(f"❌ [NEW] Fresh watchlist created but failed freshness check!")
-            return False
 
 def block_until_watchlist_ready(timeout_seconds: float = 300.0) -> bool:
     """
@@ -827,22 +819,10 @@ def ensure_watchlist_exists_for_scanners():
                 rows = cur.fetchall()
                 syms = [r[0] for r in rows if r[0]]
                 if not syms:
-                    syms = ["RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK", "SBIN", "BHARTIARTL", "ITC", "LTIM", "TMPV"]
-                df_fallback = pd.DataFrame({
-                    "Stock": syms,
-                    "Symbol": syms,
-                    "Category": ["High Momentum"] * len(syms),
-                    "FM_Score": [75.0] * len(syms),
-                    "Scan Time": [datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")] * len(syms),
-                    "Close": [500.0] * len(syms),
-                    "Volume": [1000000] * len(syms),
-                })
-                os.makedirs(os.path.dirname(WATCHLIST_PATH), exist_ok=True)
-                df_fallback.to_parquet(WATCHLIST_PATH, index=False)
-                logger.info(f"✅ Created fallback watchlist ({len(syms)} symbols) at {WATCHLIST_PATH}")
-                from watchlist_cache import get_watchlist
-                get_watchlist()
-                return True
+                    logger.error("❌ [FALLBACK WATCHLIST] No real symbols in DB; refusing to create synthetic dummy watchlist.")
+                    return False
+                logger.warning(f"⚠️ [FALLBACK WATCHLIST] DB-derived {len(syms)} real symbols available, but refusing synthetic prices/scores; trigger Daily Builder instead.")
+                return False
     except Exception as fe:
         logger.warning(f"Fallback watchlist creation warning: {fe}")
         return False
@@ -1627,8 +1607,10 @@ def run_system_scheduler():
             # Multibagger cold start removed; runs at 5:30 PM (17:30 IST) Daily
             pass
 
-            # 7:00 AM - Master Symbols Universe Refresh (active NSE/BSE equities refresh)
-            if now.hour == 7 and now.minute >= 0 and not verify_scans_ran:
+            # 7:00 AM - Master Symbols Universe Refresh (once per day)
+            _today_date = now.date()
+            if now.hour == 7 and now.minute >= 0 and getattr(run_system_scheduler, "_last_master_refresh_date", None) != _today_date:
+                run_system_scheduler._last_master_refresh_date = _today_date
                 try:
                     from stock_analyzer import refresh_master_symbols_universe
                     refresh_master_symbols_universe()
@@ -1820,7 +1802,6 @@ def check_scanner_staleness(now):
     SCANNER_CADENCE = {
         "TECHNICAL":                          "DAILY",  # runs full scan once daily post-close at 18:15 IST
         "PERFORMANCE_TRACKER":                45,       # runs every 40min (actual run takes ~30min)
-        "WEALTH_EXIT":                        15,       # runs every 5 min during market hours
         "Wealth Engine":                      "DAILY",  # runs full scan once daily at 17:00 IST
         "QUALITY_COMPOUNDER":                 "DAILY",  # runs full scan once daily at 17:00 IST
         "QUALITY_COMPOUNDER_VALUE_V2_FINAL":  "DAILY",  # alias for backward compat
@@ -1894,7 +1875,6 @@ def check_scanner_staleness(now):
                         max_gap = cadence
                         if gap_minutes > max_gap:
                             try:
-                                from main import trigger_scanner_manual
                                 auto_res = trigger_scanner_manual(sc)
                                 if auto_res and (auto_res.get("status") in ("success", "ok", "queued") or "already actively running" in str(auto_res.get("message", "")).lower()):
                                     logger.info(f"🔄 [AUTO-RECOVERY] Auto-started or actively running scanner '{sc}' (gap: {int(gap_minutes)}m)")
@@ -2291,9 +2271,10 @@ def _trigger_daily_builder(force_rebuild: bool = False, trigger_type="MANUAL", s
         build_watchlist(force_rebuild=force_rebuild, run_ctx=run_ctx, trigger_type=trigger_type, scheduler_name=scheduler_name)
         from watchlist_cache import get_watchlist
         wl = get_watchlist()
-        if run_ctx and run_ctx.total_stocks == 0 and wl is not None and not wl.empty:
-            run_ctx.set_total_stocks(len(wl))
-            run_ctx.fresh_count = len(wl)
+        if run_ctx and not getattr(run_ctx, "completed", False):
+            if run_ctx.total_stocks == 0 and wl is not None and not wl.empty:
+                run_ctx.set_total_stocks(len(wl))
+                run_ctx.fresh_count = len(wl)
             complete_scanner_execution_run(run_ctx)
         upsert_scanner_health("DAILY_BUILDER", status="OK", error_msg=None)
 

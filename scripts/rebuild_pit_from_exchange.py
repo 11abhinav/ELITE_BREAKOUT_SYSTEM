@@ -25,6 +25,7 @@ import logging
 import os
 import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from pathlib import Path
@@ -165,6 +166,22 @@ def _load_latest_price(sym: str) -> Optional[float]:
     return None
 
 
+_EARLIEST_DATES_LOCK = threading.Lock()
+
+
+def _get_earliest_dates_map(base_dir: str) -> dict:
+    if not hasattr(compute_canonical_symbol_row, "_earliest_dates_cache"):
+        with _EARLIEST_DATES_LOCK:
+            if not hasattr(compute_canonical_symbol_row, "_earliest_dates_cache"):
+                e_dates_path = os.path.join(base_dir, "data", "earliest_dates.json")
+                if os.path.exists(e_dates_path):
+                    with open(e_dates_path, "r", encoding="utf-8") as _ef:
+                        compute_canonical_symbol_row._earliest_dates_cache = json.load(_ef)
+                else:
+                    compute_canonical_symbol_row._earliest_dates_cache = {}
+    return compute_canonical_symbol_row._earliest_dates_cache
+
+
 def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
     """
     Computes a single canonical PIT snapshot record for a given symbol.
@@ -301,18 +318,13 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
 
     # [RULE 67 CHANGE-RATIONALE: Check data/earliest_dates.json and take max age so 1Y delta 1D parquets don't mask old listings]
     try:
-        e_dates_path = os.path.join(BASE_DIR, "data", "earliest_dates.json")
-        if os.path.exists(e_dates_path):
-            if not hasattr(compute_canonical_symbol_row, "_earliest_dates_cache"):
-                with open(e_dates_path, "r", encoding="utf-8") as _ef:
-                    compute_canonical_symbol_row._earliest_dates_cache = json.load(_ef)
-            e_map = compute_canonical_symbol_row._earliest_dates_cache
-            if sym_u in e_map and e_map[sym_u] not in ("UNKNOWN", None):
-                st_dt = pd.to_datetime(e_map[sym_u]).tz_localize(None).date()
-                e_age = round((as_of - st_dt).days / 365.25, 2)
-                if listing_age_years is None or e_age > listing_age_years:
-                    listing_age_years = e_age
-                    is_structural_ineligible = (listing_age_years < 5.0)
+        e_map = _get_earliest_dates_map(BASE_DIR)
+        if sym_u in e_map and e_map[sym_u] not in ("UNKNOWN", None):
+            st_dt = pd.to_datetime(e_map[sym_u]).tz_localize(None).date()
+            e_age = round((as_of - st_dt).days / 365.25, 2)
+            if listing_age_years is None or e_age > listing_age_years:
+                listing_age_years = e_age
+                is_structural_ineligible = (listing_age_years < 5.0)
     except Exception:
         pass
 
@@ -959,8 +971,7 @@ def rebuild_canonical_pit_dataset(
                     elif prev_freshness != "DATA_STALE":
                         old_row["pit_freshness_status"] = prev_freshness or "VALID"
 
-                    if not new_row.get("filing_gap_detected", False) or not prev_gap:
-                        old_row["filing_gap_detected"] = False
+                    old_row["filing_gap_detected"] = bool(new_row.get("filing_gap_detected", False))
 
                     # Preserve share_dilution_3y from old if new is null
                     if pd.isna(new_row.get("share_dilution_3y")) or new_row.get("share_dilution_3y") is None:
@@ -1132,8 +1143,8 @@ def rebuild_canonical_pit_dataset(
     certified_cnt = int((df_final["provenance_status"] == "CERTIFIED").sum())
     structural_cnt = int(df_final["is_structural_ineligible"].sum()) if "is_structural_ineligible" in df_final.columns else 0
     ev_complete_cnt = int(df_final["current_ev_ebitda"].notna().sum())
-    # Accounting: 56 BFSI (no industrial EBITDA) and structural ineligibles (<5Y listing age)
-    eligible_mature_non_bfsi = max(1, len(df_final) - 56 - structural_cnt)
+    bfsi_cnt = int(df_final["is_bfsi"].sum()) if "is_bfsi" in df_final.columns else 56
+    eligible_mature_non_bfsi = max(1, len(df_final) - bfsi_cnt - structural_cnt)
     ready_threshold = int(eligible_mature_non_bfsi * 0.85)
 
     if certified_cnt >= ready_threshold:
@@ -1157,11 +1168,13 @@ def rebuild_canonical_pit_dataset(
         "ev_ebitda_3y_median_complete": int(df_final["ev_ebitda_3y_median"].notna().sum()),
         "gaps_detected": int(df_final["filing_gap_detected"].sum()),
         "sha256": file_hash,
-        "built_at": datetime.now().isoformat(),
+        "built_at": datetime.now(IST).isoformat() if "IST" in globals() else datetime.now().isoformat(),
         "audit_summary": audit_summary,
     }
-    with open(meta_file, "w") as f:
+    _meta_tmp = f"{meta_file}.tmp.{os.getpid()}_{threading.get_ident()}"
+    with open(_meta_tmp, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
+    os.replace(_meta_tmp, meta_file)
 
     set_financial_snapshot_status(status_verdict, meta_updates=meta)
 
@@ -1174,7 +1187,8 @@ def rebuild_canonical_pit_dataset(
         except ImportError:
             from database import upload_parquet_to_db, upload_pit_raw_bundle_to_db
         upload_parquet_to_db("canonical_pit_rebuilt", out_file)
-        upload_pit_raw_bundle_to_db()
+        if not target_symbols:
+            upload_pit_raw_bundle_to_db()
         logger.info("💾 [CANONICAL REBUILD] Uploaded latest canonical snapshot & raw filings bundle to Postgres DB.")
     except Exception as _up_err:
         logger.warning(f"⚠️ [CANONICAL REBUILD] DB sync upload notice: {_up_err}")

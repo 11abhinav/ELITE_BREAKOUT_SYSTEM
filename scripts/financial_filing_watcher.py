@@ -357,7 +357,7 @@ class FinancialFilingWatcher:
                                 fmeta["period_end_date"] = norm_p
                                 dirty = True
                 if dirty:
-                    tmp_state = f"{self.state_file}.tmp.{os.getpid()}"
+                    tmp_state = f"{self.state_file}.tmp.{os.getpid()}_{threading.get_ident()}"
                     with open(tmp_state, "w") as f:
                         json.dump(data, f, indent=2)
                     os.replace(tmp_state, self.state_file)
@@ -1348,7 +1348,7 @@ class FinancialFilingWatcher:
                         pass
                 if get_unified_stock_data_health_audit:
                     try:
-                        get_unified_stock_data_health_audit(force_refresh=True)
+                        get_unified_stock_data_health_audit(force=True)
                     except Exception:
                         pass
                 logger.info(
@@ -3829,7 +3829,7 @@ class FinancialFilingWatcher:
                             pass
                     clear_unified_stock_data_health_cache()
                     try:
-                        get_unified_stock_data_health_audit(force_refresh=True)
+                        get_unified_stock_data_health_audit(force=True)
                     except Exception:
                         pass
                     logger.info(f"✅ [filling scanner] Post-recovery stale restoration check complete: {restored_count}/{len(sweep_targets)} restored.")
@@ -3861,10 +3861,19 @@ class FinancialFilingWatcher:
             duration = round(time.time() - start_ts, 2)
             processed = total_count
 
+            poll_stats = getattr(self, "last_poll_stats", {})
+            tot_scanned = poll_stats.get("total_scanned", processed)
+            up_to_date = poll_stats["already_up_to_date"] if "already_up_to_date" in poll_stats else max(0, tot_scanned - filings_found_count)
+            attempted = poll_stats["fetch_attempted"] if "fetch_attempted" in poll_stats else max(0, tot_scanned - up_to_date)
+            success = poll_stats["fetch_success"] if "fetch_success" in poll_stats else filings_found_count
+            failed = poll_stats.get("fetch_failed", 0)
+            fail_ratio = (failed / tot_scanned) if tot_scanned > 0 else 0.0
+            watcher_health_status = "DOWN" if fail_ratio > 0.25 else ("DEGRADED" if fail_ratio > 0.10 else "OK")
+
             # 5. Success update to scanner_health
             upsert_scanner_health(
                 scanner_name="FILING_WATCHER",
-                status="OK",
+                status=watcher_health_status,
                 last_success=now_ist.isoformat(),
                 processed_count=processed,
                 total_count=processed,
@@ -3887,7 +3896,7 @@ class FinancialFilingWatcher:
 
             # 5c. [RULE 67: RESTART RESILIENCE]
             # Ensure latest canonical snapshot and raw filings bundle are uploaded to PostgreSQL parquet_cache
-            # so server restarts and container redeployments immediately adopt the latest copy.
+            # when new filings were discovered so container restarts immediately adopt the latest copy.
             try:
                 try:
                     from app.database import upload_parquet_to_db, upload_pit_raw_bundle_to_db
@@ -3895,26 +3904,20 @@ class FinancialFilingWatcher:
                     from database import upload_parquet_to_db, upload_pit_raw_bundle_to_db
                 if SNAPSHOT_PATH.exists():
                     upload_parquet_to_db("canonical_pit_rebuilt", str(SNAPSHOT_PATH))
-                upload_pit_raw_bundle_to_db()
-                logger.info("💾 [filling scanner] Synchronized latest canonical snapshot & raw filings bundle to DB parquet_cache.")
+                if filings_found_count > 0:
+                    upload_pit_raw_bundle_to_db()
+                logger.info("💾 [filling scanner] Synchronized latest canonical snapshot to DB parquet_cache.")
             except Exception as _sync_db_err:
                 logger.warning(f"[filling scanner] End-of-cycle DB sync notice: {_sync_db_err}")
 
             # 6. Complete scanner_execution_history with detailed telemetry breakdown
-            poll_stats = getattr(self, "last_poll_stats", {})
-            tot_scanned = poll_stats.get("total_scanned", processed)
-            up_to_date = poll_stats["already_up_to_date"] if "already_up_to_date" in poll_stats else max(0, tot_scanned - filings_found_count)
-            attempted = poll_stats["fetch_attempted"] if "fetch_attempted" in poll_stats else max(0, tot_scanned - up_to_date)
-            success = poll_stats["fetch_success"] if "fetch_success" in poll_stats else filings_found_count
-            failed = poll_stats.get("fetch_failed", 0)
-
             if run_ctx:
                 complete_scanner_execution_run(
                     run_ctx,
                     lifecycle_status="COMPLETED",
-                    quality_status="NORMAL",
+                    quality_status="DEGRADED" if fail_ratio > 0.10 else "NORMAL",
                     total_stocks=tot_scanned,
-                    fresh_data_count=up_to_date,
+                    fresh_data_count=max(0, tot_scanned - failed),
                     data_insufficient_count=failed,
                     summary_notes=f"Audited {tot_scanned} stocks in {duration}s. Up to date: {up_to_date}, Attempted: {attempted}, Ingested: {success}, Failed: {failed}.",
                     metrics_json={

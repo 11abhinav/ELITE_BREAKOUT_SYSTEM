@@ -200,26 +200,27 @@ def _make_json_response(payload_str: str, etag: str = None, max_age: int = 10, p
 # On page load with ~10 API calls, that's 10 redundant DB round-trips.
 # Cache the result for 60 seconds per (user_id, session_token) pair.
 _session_cache = {}  # (user_id, token) -> (is_valid, timestamp)
+_session_cache_lock = threading.Lock()
 _SESSION_CACHE_TTL = 300  # seconds (5 minutes — reduces DB hits and false session expirations)
 
 def _cached_check_session(user_id, session_token):
-    """Check session validity with 60s in-memory cache to avoid DB on every API call."""
+    """Check session validity with 300s in-memory cache to avoid DB on every API call."""
     cache_key = (user_id, session_token)
     now = time.time()
-    cached = _session_cache.get(cache_key)
-    if cached and (now - cached[1]) < _SESSION_CACHE_TTL:
-        return cached[0]
-    
+    with _session_cache_lock:
+        cached = _session_cache.get(cache_key)
+        if cached and (now - cached[1]) < _SESSION_CACHE_TTL:
+            return cached[0]
+
     result = database.check_session_validity(user_id, session_token)
-    _session_cache[cache_key] = (result, now)
-    
-    # Prune stale entries periodically (keep cache small)
-    if len(_session_cache) > 100:
-        cutoff = now - _SESSION_CACHE_TTL
-        stale = [k for k, v in _session_cache.items() if v[1] < cutoff]
-        for k in stale:
-            _session_cache.pop(k, None)
-    
+    with _session_cache_lock:
+        _session_cache[cache_key] = (result, now)
+        if len(_session_cache) > 100:
+            cutoff = now - _SESSION_CACHE_TTL
+            stale = [k for k, v in _session_cache.items() if v[1] < cutoff]
+            for k in stale:
+                _session_cache.pop(k, None)
+
     return result
 
 # ── Auth Decorators ──────────────────────────────────────────────────────────
@@ -228,7 +229,7 @@ def _is_valid_admin_token() -> bool:
     token_hdr = request.headers.get("X-Admin-Token")
     if not token_hdr:
         return False
-    configured = os.getenv("ADMIN_API_TOKEN") or os.getenv("SECRET_KEY", "ELITE_BREAKOUT_SYSTEM_SECURE_PERMANENT_SECRET_KEY_PROD_2026_V10")
+    configured = os.getenv("ADMIN_API_TOKEN") or os.getenv("SECRET_KEY")
     return bool(token_hdr and configured and token_hdr == configured)
 
 def login_required(f):
@@ -8360,11 +8361,6 @@ def api_breakout_watchlist():
                             fast_p = get_cached_price(sym)
                             if fast_p is not None and float(fast_p or 0) > 0:
                                 d["cmp"] = float(fast_p)
-                                d["cmp_updated"] = datetime.now(ist).isoformat()
-                                if not d.get("last_updated"):
-                                    d["last_updated"] = datetime.now(ist).isoformat()
-                            elif d.get("breakout_level"):
-                                d["cmp"] = float(d["breakout_level"])
                                 d["cmp_updated"] = datetime.now(ist).isoformat()
                                 if not d.get("last_updated"):
                                     d["last_updated"] = datetime.now(ist).isoformat()

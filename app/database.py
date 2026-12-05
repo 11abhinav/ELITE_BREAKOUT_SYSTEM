@@ -355,9 +355,12 @@ def get_connection(timeout: int = 5):
                     try:
                         if not conn.closed and conn.info.transaction_status != 0:
                             conn.rollback()
-                        # Active pre-ping: guarantee TCP socket was not silently closed by server
-                        with conn.cursor() as _ping_cur:
-                            _ping_cur.execute("/* pool_ping */ SELECT 1;")
+                        # Throttled pre-ping (max once per 60s per connection) to catch silently closed TCP sockets
+                        _now_ping = time.time()
+                        if (_now_ping - getattr(conn, "_last_pool_ping_ts", 0.0)) > 60.0:
+                            with conn.cursor() as _ping_cur:
+                                _ping_cur.execute("/* pool_ping */ SELECT 1;")
+                            conn._last_pool_ping_ts = _now_ping
                     except Exception:
                         _safe_putconn(p, conn, close=True)
                         conn = None
@@ -12437,9 +12440,19 @@ def get_unified_stock_data_health_audit(limit_fresh: int = 2000, force: bool = F
             except Exception:
                 is_half_y = False
 
-            sym_mand_period, sym_deadline, sym_label = get_sebi_lodr_mandatory_filing_status(
-                now_dt, fy_end_month=fy_end_m, is_half_yearly=is_half_y
-            )
+            _lodr_key = (fy_end_m, is_half_y)
+            if not hasattr(get_unified_stock_data_health_audit, "_lodr_memo_day"):
+                get_unified_stock_data_health_audit._lodr_memo_day = {}
+            _today_str = now_dt.strftime("%Y-%m-%d")
+            _lodr_cache = get_unified_stock_data_health_audit._lodr_memo_day.get(_today_str)
+            if _lodr_cache is None:
+                _lodr_cache = {}
+                get_unified_stock_data_health_audit._lodr_memo_day = {_today_str: _lodr_cache}
+            if _lodr_key not in _lodr_cache:
+                _lodr_cache[_lodr_key] = get_sebi_lodr_mandatory_filing_status(
+                    now_dt, fy_end_month=fy_end_m, is_half_yearly=is_half_y
+                )
+            sym_mand_period, sym_deadline, sym_label = _lodr_cache[_lodr_key]
 
             # If symbol already identified as stale (from cooloff journal/cache), check if rebuilt snapshot is now verified FRESH
             if sym in stale_map:

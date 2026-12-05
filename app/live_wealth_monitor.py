@@ -493,17 +493,17 @@ class DataHealthGate:
         if len(df_bars) < 50:
             return DataHealthStatus.BLOCKED, f"{symbol}: INSUFFICIENT_LOOKBACK_BARS ({len(df_bars)} < 50)"
 
-        # Check required columns
-        req_cols = {"Open", "High", "Low", "Close", "Volume"}
-        available = {c.capitalize() for c in df_bars.columns}
-        if not req_cols.issubset(available):
+        # Check required columns (case-insensitive)
+        req_cols = {"open", "high", "low", "close", "volume"}
+        col_map = {str(c).lower(): c for c in df_bars.columns}
+        if not req_cols.issubset(col_map.keys()):
             return DataHealthStatus.BLOCKED, f"{symbol}: MISSING_REQUIRED_OHLCV_FIELDS"
 
         # Check for NaNs or negative prices in the last 20 bars
         recent = df_bars.tail(20)
-        closes = recent["Close" if "Close" in recent.columns else "close"].values
-        highs = recent["High" if "High" in recent.columns else "high"].values
-        lows = recent["Low" if "Low" in recent.columns else "low"].values
+        closes = recent[col_map["close"]].values
+        highs = recent[col_map["high"]].values
+        lows = recent[col_map["low"]].values
 
         if np.isnan(closes).any() or np.isnan(highs).any() or np.isnan(lows).any():
             return DataHealthStatus.BLOCKED, f"{symbol}: NAN_IN_RECENT_OHLC"
@@ -1467,15 +1467,18 @@ def run_v2_exit_check(check_type: str = "EOD", trigger_type: str = "SCHEDULED", 
                         if float(curr_pe) >= float(med_pe):
                             exit_reasons.append("VALUATION_RE_RATED")
 
-                    # 2. Canonical Model E3 Fundamental Exit (Margin collapse > 30%, D/E > 1.25, 3 consecutive profit declines)
+                    # 2. Canonical Model E3 Fundamental Exit (fail closed if required metrics missing)
                     try:
-                        eb_m = float(ctx.get("ebitda_margin") or ctx.get("op_margin_latest") or ctx.get("operating_margin") or 0.20)
-                        eb_m_init = float(ctx.get("entry_ebitda_margin") or ctx.get("op_margin_3y_median") or ctx.get("operating_margin_3y_median") or eb_m)
-                        de_val = float(ctx.get("debt_to_equity") or ctx.get("d_e") or 0.0)
-                        yoy_drops = int(ctx.get("yoy_profit_drops") or ctx.get("consecutive_profit_declines") or 0)
-                        e3_res = CanonicalRecoveryE3ExitEvaluator.evaluate(eb_m, eb_m_init, de_val, yoy_drops)
-                        if e3_res.get("exit_signal"):
-                            exit_reasons.append(f"MODEL_E3_{e3_res.get('reason')}")
+                        _raw_eb = ctx.get("ebitda_margin") or ctx.get("op_margin_latest") or ctx.get("operating_margin")
+                        _raw_de = ctx.get("debt_to_equity") if ctx.get("debt_to_equity") is not None else ctx.get("d_e")
+                        if _raw_eb is not None and _raw_de is not None:
+                            eb_m = float(_raw_eb)
+                            eb_m_init = float(ctx.get("entry_ebitda_margin") or ctx.get("op_margin_3y_median") or ctx.get("operating_margin_3y_median") or eb_m)
+                            de_val = float(_raw_de)
+                            yoy_drops = int(ctx.get("yoy_profit_drops") or ctx.get("consecutive_profit_declines") or 0)
+                            e3_res = CanonicalRecoveryE3ExitEvaluator.evaluate(eb_m, eb_m_init, de_val, yoy_drops)
+                            if e3_res.get("exit_signal"):
+                                exit_reasons.append(f"MODEL_E3_{e3_res.get('reason')}")
                     except Exception as _e3_err:
                         logger.debug(f"Recovery E3 evaluation notice for {sym}: {_e3_err}")
 
@@ -1492,10 +1495,13 @@ def run_v2_exit_check(check_type: str = "EOD", trigger_type: str = "SCHEDULED", 
                 else:
                     # ── QUALITY COMPOUNDER EXIT LOGIC ──
                     fund_exit_confirmed = False
-                    roce_init = float(ctx.get("roce_5y_avg", 15.0) or 15.0)
-                    roce_curr = float(al.get("current_roce", roce_init) or roce_init)
-                    if roce_curr < (0.75 * roce_init) or roce_curr < 10.0:
-                        fund_exit_confirmed = True
+                    _raw_roce_init = ctx.get("roce_5y_avg")
+                    if _raw_roce_init is not None:
+                        roce_init = float(_raw_roce_init)
+                        _raw_roce_curr = al.get("current_roce")
+                        roce_curr = float(_raw_roce_curr) if _raw_roce_curr is not None else roce_init
+                        if roce_curr < (0.75 * roce_init) or roce_curr < 10.0:
+                            fund_exit_confirmed = True
 
                     if sma200_exit_confirmed:
                         exit_reasons.append("SMA200_BREAK")

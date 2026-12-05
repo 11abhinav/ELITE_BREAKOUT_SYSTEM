@@ -384,8 +384,9 @@ class UpstoxProvider(ProviderInterface):
         
         if not token:
             self._status = ProviderStatus.AUTH_FAILED
-            self._health_score -= 10
-            raise PermissionError("UPSTOX_ACCESS_TOKEN is completely missing from config.")
+            self._health_score = max(0, self._health_score - 10)
+            logger.error("UPSTOX_ACCESS_TOKEN is missing from config.")
+            return NormalizedMarketData(symbol, timeframe, pd.DataFrame(), DataProvenance(self.provider_name, start_time, 0.0, 0), error="UPSTOX_ACCESS_TOKEN missing")
             
         adjusted_range_to = range_to
         if range_to and hasattr(range_to, "weekday"):
@@ -434,7 +435,7 @@ class UpstoxProvider(ProviderInterface):
                 
             if response.status_code == 401:
                 self._status = ProviderStatus.AUTH_FAILED
-                self._health_score -= 20
+                self._health_score = max(0, self._health_score - 20)
                 logger.error(f"❌ [UPSTOX] HTTP 401 Auth EXPIRED for {symbol} — token is invalid or expired. Re-login required.")
                 return NormalizedMarketData(symbol, timeframe, pd.DataFrame(), DataProvenance(self.provider_name, start_time, latency, 0), error="401 Auth Expired")
                 

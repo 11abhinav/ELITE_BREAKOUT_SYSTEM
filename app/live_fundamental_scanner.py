@@ -8142,7 +8142,7 @@ class QualityValueRecoveryScanner:
                         logger.warning(f"Could not dispatch recovery completion notification: {notif_err}")
 
                     return {
-                        "status": "OK",
+                        "status": health_status,
                         "total_scanned": evaluated_count,
                         "strategy_passed_count": len(strategy_qualified_candidates),
                         "prebuy_blocked_count": prebuy_blocked_count,

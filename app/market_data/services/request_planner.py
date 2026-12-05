@@ -47,22 +47,31 @@ class RequestPlanner:
             last_ts = last_ts.tz_convert(IST)
             
         # 3. Check if cache is fresh enough
-        # For simplicity, if last_ts is today, and timeframe is daily, we consider it fresh
+        # For daily timeframe, only treat today's bar as final if market is closed (>=15:30 IST) and candle is complete
         if timeframe in ("1d", "1D", "D"):
-            if last_ts.date() >= now.date():
+            is_after_close = (now.hour > 15) or (now.hour == 15 and now.minute >= 30)
+            if last_ts.date() > now.date() or (last_ts.date() == now.date() and is_after_close and cached_data.is_complete_candle):
                 return False, None, None
-                
+
         # 4. If cache is stale, compute delta
         # Delta range_from should be (last_ts - 1 day) to ensure overlapping candles
         from datetime import timedelta
-        
+
         delta_from = last_ts - timedelta(days=1)
-        
-        # If the requested range_from is earlier than our cache's earliest data, 
+
+        # If the requested range_from is earlier than our cache's earliest data,
         # we need a FULL fetch instead of a delta.
-        earliest_ts = pd.to_datetime(df.index[0])
+        if "Datetime" in df.columns:
+            earliest_raw = df["Datetime"].iloc[0]
+        elif "Date" in df.columns:
+            earliest_raw = df["Date"].iloc[0]
+        else:
+            earliest_raw = df.index[0]
+        earliest_ts = pd.to_datetime(earliest_raw)
         if earliest_ts.tzinfo is None:
             earliest_ts = earliest_ts.tz_localize(IST)
+        else:
+            earliest_ts = earliest_ts.tz_convert(IST)
             
         if range_from < earliest_ts:
             return True, range_from, range_to

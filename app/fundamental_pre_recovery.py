@@ -344,7 +344,7 @@ class FundamentalPreRecoveryEngine:
                 break
 
         # [RULE 67 CHANGE-RATIONALE: Progressive recovery of current_ev_ebitda & current_pe from Upstox Key Ratios]
-        if "current_ev_ebitda" in df.columns and (df.loc[idx, "current_ev_ebitda"].isna().any() or df.loc[idx, "current_ev_ebitda"].iloc[0] is None):
+        if idx.any() and "current_ev_ebitda" in df.columns and (df.loc[idx, "current_ev_ebitda"].isna().any() or df.loc[idx, "current_ev_ebitda"].iloc[0] is None):
             try:
                 val_ratios = self.router.recover_valuation_ratios(symbol)
                 if val_ratios and val_ratios.get("current_ev_ebitda") is not None:
@@ -659,7 +659,7 @@ class FundamentalPreRecoveryEngine:
                         provider=trace.get("resolved_source", "ROUTER"),
                         status=aud.get("availability_status", "DATA_UNAVAILABLE"),
                         reason=aud.get("block_reason") or aud.get("final_classification", "DATA_UNAVAILABLE"),
-                        scanner_family="QUALITY_COMPOUNDER",
+                        scanner_family=self.scanner_name or "FUNDAMENTAL",
                         field=fld,
                         missing_fields=missing_fields,
                         source_attempts=attempts_map,

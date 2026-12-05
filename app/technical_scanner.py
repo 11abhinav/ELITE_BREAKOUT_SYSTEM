@@ -1426,12 +1426,15 @@ def detect_technical_setup(
             if last_rejected_candidate is None:
                 last_rejected_candidate = cand
                 last_rejected_room_r = cand_room_r
+                last_rejected_sl = cand_sl
+                last_rejected_risk_p = cand_risk_p
+                last_rejected_target_res = cand_target_res
 
     if primary is None:
         rep_cand = last_rejected_candidate or candidate_patterns[0]
-        trace["05_RISK"]["sl"] = cand_sl
-        trace["05_RISK"]["risk_pct"] = cand_risk_p
-        trace["05_RISK"]["target_resistance"] = cand_target_res
+        trace["05_RISK"]["sl"] = locals().get("last_rejected_sl", cand_sl)
+        trace["05_RISK"]["risk_pct"] = locals().get("last_rejected_risk_p", cand_risk_p)
+        trace["05_RISK"]["target_resistance"] = locals().get("last_rejected_target_res", cand_target_res)
         trace["05_RISK"]["room_r"] = round(last_rejected_room_r, 2)
         trace["05_RISK"]["status"] = "REJECT"
         trace["05_RISK"]["rejection_code"] = f"{rep_cand['pattern']}_ROOM_LT_1_5R"
@@ -1599,7 +1602,7 @@ def run_technical_scan(
                 record_skipped_execution_run(scanner_name="TECHNICAL", trigger_type=trigger_type, scheduler_name=scheduler_name, stop_reason="Scanner lock held (previous run active)")
             except Exception:
                 pass
-        return {"status": "skipped", "reason": "already_running"}
+        return 0
 
     acquired_global = False
     acquired_scan = False
@@ -1611,8 +1614,8 @@ def run_technical_scan(
         from engine.production.governance_registry import get_current_macro_regime
         current_regime = get_current_macro_regime()
     except Exception as e:
-        logger.warning(f"⚠️ [TECHNICAL PRE-FLIGHT] Could not resolve current macro regime ({e}); defaulting to BULL")
-        current_regime = "BULL"
+        logger.warning(f"⚠️ [TECHNICAL PRE-FLIGHT] Could not resolve current macro regime ({e}); failing closed (UNKNOWN)")
+        current_regime = "UNKNOWN"
 
     if current_regime != "BULL":
         logger.info(f"⏭️ [TECHNICAL PRE-FLIGHT] Suppressed: TECHNICAL is certified exclusively in BULL regime (Current: {current_regime}). Skipping execution to conserve CPU.")
@@ -1800,6 +1803,8 @@ def run_technical_scan(
                 rejection_counts["STALE_DATA"] = rejection_counts.get("STALE_DATA", 0) + 1
                 continue
             if outcome == "EXCEPTION":
+                if real_run_ctx:
+                    real_run_ctx.mark_incomplete(1)
                 rejection_counts["EXCEPTION"] = rejection_counts.get("EXCEPTION", 0) + 1
                 continue
 
@@ -1916,7 +1921,7 @@ def run_technical_scan(
                                 f"🛡️ <b>Stop Loss:</b> ₹{sl:.2f} (-{cand['risk_pct']}%)\n"
                                 f"🎯 <b>Target 1:</b> ₹{t1:.2f} (1:1.5 RR)\n"
                                 f"🎯 <b>Target 2:</b> ₹{t2:.2f} (1:3.0 RR)\n"
-                                f"🎯 <b>Target 3:</b> ₹{t3:.2f} (1:4.5 RR)\n"
+                                f"🎯 <b>Target 3:</b> ₹{t3:.2f} (1:5.0 RR)\n"
                                 f"🚀 <b>Room to Resistance:</b> {cand['room_to_resistance_r']:.1f}R (Clear space ≥1.5R)\n"
                                 f"━━━━━━━━━━━━━━━━━━━━\n"
                                 f"⭐ <b>Institutional Score:</b> {score}/100\n"
@@ -1958,9 +1963,14 @@ def run_technical_scan(
             f"✅ [TECHNICAL] Cycle complete in {duration}s | Processed: {len(watchlist)} | Alerts Saved: {alerts_saved}"
         )
 
+        _tot_w = max(len(watchlist), 1)
+        _data_failures = rejection_counts.get("NO_DATA", 0) + rejection_counts.get("EXCEPTION", 0)
+        _fail_ratio = _data_failures / _tot_w
+        _tech_status = "DOWN" if _fail_ratio > 0.25 else ("DEGRADED" if _fail_ratio > 0.10 else "OK")
+
         upsert_scanner_health(
             scanner_name="TECHNICAL",
-            status="OK",
+            status=_tech_status,
             last_success=datetime.now(IST).isoformat(),
             today_alerts=alerts_saved,
             processed_count=len(watchlist),

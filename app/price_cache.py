@@ -1448,7 +1448,7 @@ def _download_all_robust(watchlist: pd.DataFrame, period: str, interval: str, re
                             #   indicator lookback + burn-in padding. 1m-5m stay high to ensure enough trading days.
                             # - MULTIBAGGER FIX: The old 2000 row limit truncated the 10-year Multibagger scan (which needs ~2520 days).
                             #   Daily limit is now raised to 3000 rows to ensure 10-year history remains cached intact.
-                            if 'm' in interval:
+                            if interval.endswith('m') and interval != '1mo':
                                 if interval in ('1m', '2m', '3m'):
                                     max_rows = 1500
                                 elif interval == '5m':
@@ -1947,15 +1947,20 @@ def get_price_cache_stats() -> dict:
         keys_count = len(_cache)
         total_dfs = 0
         total_bytes = 0
-        for entry in _cache.values():
-            if isinstance(entry, dict) and "data" in entry and isinstance(entry["data"], dict):
-                total_dfs += len(entry["data"])
-                for df in entry["data"].values():
-                    if isinstance(df, pd.DataFrame):
-                        try:
-                            total_bytes += df.memory_usage(deep=False).sum()
-                        except Exception:
-                            pass
+        for sym_map in _cache.values():
+            if not isinstance(sym_map, dict):
+                continue
+            if "data" in sym_map and isinstance(sym_map["data"], dict):
+                iter_vals = sym_map["data"].values()
+            else:
+                iter_vals = (v.get("data") if isinstance(v, dict) else None for v in sym_map.values())
+            for df in iter_vals:
+                if isinstance(df, pd.DataFrame):
+                    total_dfs += 1
+                    try:
+                        total_bytes += df.memory_usage(deep=False).sum()
+                    except Exception:
+                        pass
         return {
             "keys": keys_count,
             "entries": total_dfs,
@@ -1994,7 +1999,8 @@ _FAST_CMP_MEMO: dict = {}  # symbol -> (price, source, is_live, timestamp, cache
 
 def get_cached_df(symbol: str, interval: str = "1d", period: str = "1y") -> pd.DataFrame:
     """Retrieve a cached dataframe from RAM or disk parquet without making network requests."""
-    key = (interval, period)
+    norm_period = "1y" if (interval == "1d" and period in ("10d", "1mo", "3mo", "6mo")) else period
+    key = (interval, norm_period)
     with _lock:
         if key in _cache and isinstance(_cache[key], dict):
             entry = _cache[key].get(symbol)
@@ -2080,28 +2086,45 @@ def get_cached_price_details(symbol: str) -> Tuple[Optional[float], str, bool, O
         pass
 
     # 2. Check fast RAM CMP memo (30s TTL)
-    if clean_sym in _FAST_CMP_MEMO:
-        cached_tuple = _FAST_CMP_MEMO[clean_sym]
-        if (now_mono - cached_tuple[4]) < 30.0:
-            return cached_tuple[0], cached_tuple[1], cached_tuple[2], cached_tuple[3]
+    with _lock:
+        if len(_FAST_CMP_MEMO) > 5000:
+            _FAST_CMP_MEMO.clear()
+        if clean_sym in _FAST_CMP_MEMO:
+            cached_tuple = _FAST_CMP_MEMO[clean_sym]
+            if (now_mono - cached_tuple[4]) < 30.0:
+                return cached_tuple[0], cached_tuple[1], cached_tuple[2], cached_tuple[3]
 
-    # 3. Fallback to daily close cache (memoized in RAM after first read)
+    # 3. Fallback to daily close cache (memoized in RAM after first read; block multi-day stale parquets)
     try:
-        df = get_cached_df(symbol, interval="1d", period="10d")
+        df = get_cached_df(symbol, interval="1d", period="1y")
         if df is not None and not df.empty and "Close" in df.columns:
             valid_df = df.dropna(subset=["Close"])
             if not valid_df.empty:
                 last_row = valid_df.iloc[-1]
-                dt = last_row.get("Datetime") or last_row.name
-                dt_str = str(dt) if dt else None
-                res = (float(last_row["Close"]), "DAILY_CACHE", False, dt_str)
-                _FAST_CMP_MEMO[clean_sym] = (*res, now_mono)
+                dt = last_row.get("Datetime") or last_row.get("Date") or last_row.name
+                dt_str = str(dt) if dt is not None else None
+                is_stale_bar = False
+                if dt is not None:
+                    try:
+                        from market_utils import evaluate_data_staleness
+                        last_dt = pd.to_datetime(dt, errors="coerce")
+                        if last_dt is not None and not pd.isna(last_dt):
+                            is_stale_bar = bool(evaluate_data_staleness(last_dt).get("is_stale", False))
+                    except Exception:
+                        pass
+                if is_stale_bar:
+                    res = (None, "STALE_DAILY_CACHE", False, dt_str)
+                else:
+                    res = (float(last_row["Close"]), "DAILY_CACHE", False, dt_str)
+                with _lock:
+                    _FAST_CMP_MEMO[clean_sym] = (*res, now_mono)
                 return res
     except Exception:
         pass
 
     res = (None, "UNAVAILABLE", False, None)
-    _FAST_CMP_MEMO[clean_sym] = (*res, now_mono)
+    with _lock:
+        _FAST_CMP_MEMO[clean_sym] = (*res, now_mono)
     return res
 
 

@@ -29,40 +29,36 @@ class FetchCoordinator:
         with self._lock:
             if key in self._inflight:
                 logger.info(f"Deduplicating fetch for {key}. Awaiting existing Future.")
-                event, _ = self._inflight[key]
+                entry = self._inflight[key]
                 is_new = False
             else:
-                event = threading.Event()
-                self._inflight[key] = (event, None)
+                entry = [threading.Event(), None]
+                self._inflight[key] = entry
                 is_new = True
-                
+
         if not is_new:
-            event.wait()
-            with self._lock:
-                # Retrieve result populated by the worker thread
-                _, result = self._inflight.get(key, (None, None))
-                return result
-                
+            entry[0].wait()
+            return entry[1]
+
         # We are the designated fetcher thread
+        result = None
         try:
             provider = self.provider_manager.get_best_provider(timeframe)
             if not provider:
                 raise ValueError(f"No healthy provider for {timeframe}")
-                
+
             result = provider.fetch_ohlcv(symbol, timeframe, range_from, range_to)
-            
+
         except Exception as e:
             logger.error(f"FetchCoordinator failed to fetch {symbol}: {e}")
             result = None
-            
+
         finally:
             with self._lock:
-                # Store result and wake up any deduplicated threads
-                self._inflight[key] = (event, result)
-                event.set()
-                # Clean up memory
-                del self._inflight[key]
-                
+                entry[1] = result
+                entry[0].set()
+                self._inflight.pop(key, None)
+
         return result
         
     def fetch_batch_delta(self, symbols: List[str], timeframe: str, range_from: datetime, range_to: datetime) -> Dict[str, NormalizedMarketData]:

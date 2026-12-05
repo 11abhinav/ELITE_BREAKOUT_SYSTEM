@@ -57,10 +57,11 @@ class HistoricalDataService:
         results = {}
         missing_symbols = []
         
-        # Check cache for all
+        # Check cache for all using RequestPlanner freshness rules
         for sym in symbols:
             cached = self.cache_manager.get_cache(sym, timeframe, range_from, range_to)
-            if cached and cached.is_complete_candle:
+            needs_fetch, _, _ = self.request_planner.evaluate(cached, timeframe, range_from, range_to)
+            if cached and not needs_fetch:
                 results[sym] = cached
             else:
                 missing_symbols.append(sym)
