@@ -4115,20 +4115,41 @@ def api_admin_prune_unqualified_universe():
     and prunes them from cooloff, clean universe JSON, and canonical_pit_rebuilt.
     """
     try:
-        from database import demote_unqualified_universe_symbols, restore_pit_raw_bundle_from_db
+        import pandas as _pd
+        from database import demote_unqualified_universe_symbols, load_canonical_pit_snapshot
         from live_fundamental_scanner import ApprovedUniverseRegistry
         from stock_analyzer import has_qualifying_annual_pit
 
         req_json = request.get_json(silent=True) or {}
         dry_run = bool(req_json.get("dry_run", False))
 
-        try:
-            restore_pit_raw_bundle_from_db()
-        except Exception:
-            pass
-
         approved = sorted(ApprovedUniverseRegistry().approved_symbols or [])
-        unqualified = [sym for sym in approved if not has_qualifying_annual_pit(sym)]
+        snap_df = load_canonical_pit_snapshot(allow_gateway=False)
+        snap_map = {}
+        if snap_df is not None and not snap_df.empty and "symbol" in snap_df.columns:
+            for _, row in snap_df.iterrows():
+                su = str(row.get("symbol") or "").strip().upper()
+                if su:
+                    snap_map[su] = row
+
+        data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "pit_raw_filings")
+        unqualified = []
+        for sym in approved:
+            raw_path = os.path.join(data_dir, f"{sym}.json")
+            if os.path.exists(raw_path):
+                if not has_qualifying_annual_pit(sym):
+                    unqualified.append(sym)
+                continue
+            row = snap_map.get(sym)
+            if row is None:
+                unqualified.append(sym)
+                continue
+            ann_cnt = row.get("annual_filing_count")
+            ann_per = str(row.get("latest_annual_period") or "").strip()
+            has_ann_cnt = ann_cnt is not None and not _pd.isna(ann_cnt) and int(float(ann_cnt)) > 0
+            has_ann_per = ann_per.endswith("-03-31") or ann_per.endswith("-12-31")
+            if not (has_ann_cnt and has_ann_per):
+                unqualified.append(sym)
 
         if dry_run:
             return jsonify({
