@@ -735,7 +735,21 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
                         q_sh_derived = (float(best_qf["net_profit"]) * 10.0) / float(best_qf["eps"])
                         af_copy["shares_outstanding"] = q_sh_derived
         dilution_annual_rows.append(af_copy)
-    dilution_res = compute_share_dilution_3y(dilution_annual_rows, symbol=sym_u)
+    try:
+        from app.corporate_actions import get_corporate_actions_for_symbol, sync_nse_corporate_actions
+    except ImportError:
+        from corporate_actions import get_corporate_actions_for_symbol, sync_nse_corporate_actions
+    ca_list = get_corporate_actions_for_symbol(sym_u)
+    dilution_res = compute_share_dilution_3y(dilution_annual_rows, symbol=sym_u, corporate_actions=ca_list)
+    if (
+        dilution_res.reason
+        and "CAPITAL_RESTRUCTURE_UNADJUSTED" in str(dilution_res.reason)
+        and os.getenv("ELITE_SKIP_CA_SYNC", "0") != "1"
+    ):
+        synced_ca = sync_nse_corporate_actions(sym_u)
+        if synced_ca:
+            ca_list = get_corporate_actions_for_symbol(sym_u)
+            dilution_res = compute_share_dilution_3y(dilution_annual_rows, symbol=sym_u, corporate_actions=ca_list)
     dilution_val = dilution_res.share_dilution_3y
     dilution_status = dilution_res.status.value if hasattr(dilution_res.status, "value") else str(dilution_res.status)
 

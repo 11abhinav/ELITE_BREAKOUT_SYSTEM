@@ -226,6 +226,100 @@ def get_cumulative_split_factor(symbol: str, entry_date_val: Any, exit_date_val:
     return res_factor
 
 
+def _parse_nse_ca_subject(subject: str) -> Optional[tuple]:
+    """Parse NSE corporate action subject into (action_type, adjustment_factor)."""
+    import re as _re
+    s_up = str(subject or "").strip().upper()
+    if "BONUS" in s_up:
+        m = _re.search(r"(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)", s_up)
+        if m:
+            num, den = float(m.group(1)), float(m.group(2))
+            if den > 0 and num > 0:
+                return ("BONUS", round((num + den) / den, 6))
+    if "SPLIT" in s_up or "SUB-DIVISION" in s_up or "SUBDIVISION" in s_up:
+        m = _re.search(r"FROM\s+RS\.?\s*(\d+(?:\.\d+)?)\s*/?-?.*?TO\s+RS\.?\s*(\d+(?:\.\d+)?)", s_up)
+        if m:
+            old_fv, new_fv = float(m.group(1)), float(m.group(2))
+            if new_fv > 0 and old_fv > new_fv:
+                return ("SPLIT", round(old_fv / new_fv, 6))
+    return None
+
+
+def sync_nse_corporate_actions(symbol: str) -> List[Dict[str, Any]]:
+    """Fetch BONUS and SPLIT corporate actions from NSE and persist into corporate_actions_history."""
+    sym = str(symbol or "").strip().upper().replace(".NS", "").replace(".BO", "")
+    if not sym:
+        return []
+    url = f"https://www.nseindia.com/api/corporates-corporateActions?index=equities&symbol={sym}"
+    rows_raw = []
+    try:
+        try:
+            from app.data_providers.nse_xbrl_provider import NseXbrlProvider
+        except ImportError:
+            from data_providers.nse_xbrl_provider import NseXbrlProvider
+        prov = NseXbrlProvider()
+        data = prov._nse_get_json(url, symbol=sym, timeout=15)
+        if isinstance(data, list):
+            rows_raw = data
+        elif isinstance(data, dict) and isinstance(data.get("data"), list):
+            rows_raw = data["data"]
+    except Exception as e:
+        logger.debug(f"[CorporateActions] NSE fetch warning for {sym}: {e}")
+        return []
+
+    synced = []
+    for item in rows_raw:
+        if not isinstance(item, dict):
+            continue
+        subj = item.get("subject") or item.get("purpose") or ""
+        parsed = _parse_nse_ca_subject(subj)
+        if not parsed:
+            continue
+        act_type, factor = parsed
+        ex_raw = str(item.get("exDate") or item.get("ex_date") or "").strip()
+        if not ex_raw or ex_raw == "-":
+            continue
+        try:
+            ex_dt = pd.to_datetime(ex_raw, errors="coerce")
+            if ex_dt is None or pd.isna(ex_dt):
+                continue
+            ex_iso = ex_dt.date().isoformat()
+        except Exception:
+            continue
+        register_corporate_action(sym, ex_iso, act_type, factor, notes=str(subj)[:200])
+        synced.append({"ex_date": ex_iso, "action_type": act_type, "adjustment_factor": factor})
+    if synced:
+        _BULK_SPLIT_MAP.pop(sym, None)
+        _SPLIT_FACTOR_CACHE.clear()
+    return synced
+
+
+def get_corporate_actions_for_symbol(symbol: str) -> List[Dict[str, Any]]:
+    """Return all SPLIT/BONUS corporate actions for a symbol from corporate_actions_history."""
+    sym = str(symbol or "").strip().upper().replace(".NS", "").replace(".BO", "")
+    if not sym:
+        return []
+    init_corporate_actions_db()
+    out: List[Dict[str, Any]] = []
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT ex_date, action_type, split_factor FROM corporate_actions_history "
+                    "WHERE symbol = %s AND split_factor > 1.0 ORDER BY ex_date ASC",
+                    (sym,),
+                )
+                for r in (cur.fetchall() or []):
+                    out.append({
+                        "ex_date": str(r[0]),
+                        "action_type": str(r[1] or "SPLIT").upper(),
+                        "adjustment_factor": float(r[2]),
+                    })
+    except Exception as e:
+        logger.debug(f"[CorporateActions] DB read warning for {sym}: {e}")
+    return out
+
+
 def adjust_trade_for_corporate_actions(trade: dict) -> dict:
     """
     Pure Functional Trade Adjuster:

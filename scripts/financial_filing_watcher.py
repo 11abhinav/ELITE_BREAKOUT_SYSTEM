@@ -2278,6 +2278,10 @@ class FinancialFilingWatcher:
                     and (
                         is_bse_only
                         or needs_recent_annual_fallback
+                        or needs_5y_annual_backfill
+                        or has_intermediate_gap
+                        or has_missing_bs_facts
+                        or has_missing_canonical_metrics
                         or (not nse_has_facts and (not has_latest_concluded_facts or not has_latest_concluded_quarter))
                         or (not has_structured_facts and (needs_bootstrap or not market_sweep_ok))
                     )
@@ -2394,6 +2398,33 @@ class FinancialFilingWatcher:
                                         candidate_anns.extend(nse_disc)
                                 except Exception as _nse_disc_err:
                                     logger.debug(f"[filling scanner] Tier-3 NSE announcement discovery error for {sym_u}: {_nse_disc_err}")
+
+                        # Also query NSE Annual Reports archive when historical/recent annuals or BS facts are missing
+                        if nse_prov and (needs_5y_annual_backfill or has_intermediate_gap or has_missing_bs_facts or not has_recent_annual_anywhere):
+                            try:
+                                _ar_url = f"https://www.nseindia.com/api/annual-reports?index=equities&symbol={sym_u}"
+                                _ar_json = nse_prov._nse_get_json(_ar_url, symbol=sym_u, timeout=15)
+                                _ar_items = _ar_json.get("data", []) if isinstance(_ar_json, dict) else (_ar_json if isinstance(_ar_json, list) else [])
+                                for _ar in _ar_items:
+                                    if not isinstance(_ar, dict):
+                                        continue
+                                    _fn = str(_ar.get("fileName") or "").strip()
+                                    _to_yr = str(_ar.get("toYr") or _ar.get("to_yr") or "").strip()
+                                    _from_yr = str(_ar.get("fromYr") or _ar.get("from_yr") or "").strip()
+                                    if not _fn or not _to_yr.isdigit():
+                                        continue
+                                    _ar_pend = f"{_to_yr}-03-31"
+                                    if _ar_pend >= min_cutoff and _ar_pend not in covered_annual_periods:
+                                        candidate_anns.append({
+                                            "attchmntFile": _fn,
+                                            "desc": f"Annual Report FY {_from_yr}-{_to_yr} Audited Financial Results",
+                                            "period_end_date": _ar_pend,
+                                            "statement_type": "ANNUAL",
+                                            "bse_category": "result",
+                                            "an_dt": _ar.get("filingDate") or f"{_to_yr}-09-30",
+                                        })
+                            except Exception as _ar_err:
+                                logger.debug(f"[filling scanner] NSE annual-reports discovery note for {sym_u}: {_ar_err}")
 
                         # [RULE 67 CHANGE-RATIONALE: ELIMINATE_DUPLICATE_BSE_SCRAPE_v1.0]
                         # Step 2 is the authoritative BSE polling gate (lines 1350-1425).

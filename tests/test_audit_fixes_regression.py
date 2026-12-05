@@ -134,3 +134,28 @@ def test_close_position_atomic_allows_partial_win_and_scales_pnl(monkeypatch):
     assert "PARTIAL_WIN_1" in update_sql
     assert update_params[5] == 200.0  # (120 - 100) * 10 shares
 
+
+def test_parse_nse_ca_subject_and_bonus_dilution():
+    from app.corporate_actions import _parse_nse_ca_subject
+    from app.financial_data_integrity import compute_share_dilution_3y, DataStatus
+
+    assert _parse_nse_ca_subject("Bonus 5:1") == ("BONUS", 6.0)
+    assert _parse_nse_ca_subject("Bonus 2:1") == ("BONUS", 3.0)
+    assert _parse_nse_ca_subject("Bonus 1:1") == ("BONUS", 2.0)
+    assert _parse_nse_ca_subject("Face Value Split (Sub-Division) - From Rs 10/- Per Share To Rs 2/- Per Share") == ("SPLIT", 5.0)
+
+    # SANDUMA: 27M -> 486M with 5:1 (2024-02-02) + 2:1 (2025-09-22) = 18x -> 0% dilution
+    annuals = [
+        {"period_end_date": "2023-03-31", "shares_outstanding": 27_000_000.0},
+        {"period_end_date": "2024-03-31", "shares_outstanding": 162_000_000.0},
+        {"period_end_date": "2025-03-31", "shares_outstanding": 162_000_000.0},
+        {"period_end_date": "2026-03-31", "shares_outstanding": 486_000_000.0},
+    ]
+    ca = [
+        {"ex_date": "2024-02-02", "action_type": "BONUS", "adjustment_factor": 6.0},
+        {"ex_date": "2025-09-22", "action_type": "BONUS", "adjustment_factor": 3.0},
+    ]
+    res = compute_share_dilution_3y(annuals, symbol="SANDUMA", corporate_actions=ca)
+    assert res.status == DataStatus.VALID
+    assert res.share_dilution_3y == 0.0
+
