@@ -4115,15 +4115,24 @@ def api_admin_prune_unqualified_universe():
     and prunes them from cooloff, clean universe JSON, and canonical_pit_rebuilt.
     """
     try:
-        from database import demote_unqualified_universe_symbols, get_unified_stock_data_health_audit
+        from database import demote_unqualified_universe_symbols, restore_stock_data_health_from_db
 
         req_json = request.get_json(silent=True) or {}
         dry_run = bool(req_json.get("dry_run", False))
 
-        stale_stocks, fresh_stocks = get_unified_stock_data_health_audit(limit_fresh=2000, force=False)
-        fresh_set = {str(st.get("symbol") or "").strip().upper() for st in (fresh_stocks or []) if st.get("symbol")}
+        payload = _STOCK_DATA_HEALTH_CACHE.get("payload")
+        if not payload:
+            raw_json = restore_stock_data_health_from_db()
+            if raw_json:
+                payload = json.loads(raw_json)
+        if not payload:
+            return jsonify({"status": "error", "error": "stock_data_health cache not yet populated; retry in 30s"}), 503
+
+        stale_stocks = payload.get("stale_stocks") or []
+        fresh_stocks = payload.get("fresh_stocks") or []
+        fresh_set = {str(st.get("symbol") or "").strip().upper() for st in fresh_stocks if st.get("symbol")}
         unqualified = []
-        for st in (stale_stocks or []):
+        for st in stale_stocks:
             sym = str(st.get("symbol") or "").strip().upper()
             if not sym or sym in fresh_set:
                 continue
@@ -4131,7 +4140,7 @@ def api_admin_prune_unqualified_universe():
             if not ann_per:
                 unqualified.append(sym)
         unqualified = sorted(set(unqualified))
-        total_checked = len(fresh_set) + len(stale_stocks or [])
+        total_checked = len(fresh_set) + len(stale_stocks)
 
         if dry_run:
             return jsonify({
