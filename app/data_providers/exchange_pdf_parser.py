@@ -1377,11 +1377,15 @@ class ExchangePdfParser:
         total_doc_pages = len(reader.pages)
         max_scan_pages = min(32, total_doc_pages)
 
-        # Fast C++ batch page text extraction via Poppler `pdftotext` (~0.1-0.5s for 32 pages, SIGKILL on hang)
+        # Fast C++ batch page text extraction via Poppler `pdftotext` (~0.1-0.8s, SIGKILL on hang).
+        # For full Annual Reports (>40 pages), scan up to 300 pages so we reach the audited P&L/Balance Sheet.
         cached_page_texts: Dict[int, str] = {}
         if tmp_pdf_path and _HAS_PDFTOTEXT:
-            fast_pages = _extract_pdf_pages_fast(tmp_pdf_path, max_pages=max_scan_pages, timeout=10.0)
+            _fast_limit = min(300, total_doc_pages) if total_doc_pages > 40 else max_scan_pages
+            fast_pages = _extract_pdf_pages_fast(tmp_pdf_path, max_pages=_fast_limit, timeout=15.0)
             if fast_pages:
+                if total_doc_pages > 40 and len(fast_pages) > max_scan_pages:
+                    max_scan_pages = len(fast_pages)
                 for p_idx, p_t in fast_pages.items():
                     if _is_char_fragmented(p_t):
                         lay_t = _extract_page_layout_fast(tmp_pdf_path, p_idx, timeout=3.5)
@@ -2915,7 +2919,7 @@ class ExchangePdfParser:
             if att_file.startswith("/"):
                 att_file = f"https://nsearchives.nseindia.com{att_file}"
             att_lower = att_file.lower()
-            if not (".pdf" in att_lower or "annpdfopen" in att_lower):
+            if not (".pdf" in att_lower or ".zip" in att_lower or "annpdfopen" in att_lower):
                 continue
 
             att_norm_key = att_file.split("?")[0].lower() if "nseindia" in att_lower else att_lower

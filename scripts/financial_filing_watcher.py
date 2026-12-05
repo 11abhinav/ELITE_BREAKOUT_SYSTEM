@@ -2472,7 +2472,7 @@ class FinancialFilingWatcher:
                                 continue
                             raw_att = str(ann.get("attchmntFile") or ann.get("attachmentUrl") or "").strip()
                             att_f = raw_att.lower()
-                            if not (".pdf" in att_f or "annpdfopen" in att_f):
+                            if not (".pdf" in att_f or ".zip" in att_f or "annpdfopen" in att_f):
                                 continue
                             # Skip exact URLs already attempted & parsed in Step 0 direct sweep (prevents duplicate PDF downloads; still tries BSE/other URLs!)
                             norm_att_key = raw_att.split("?")[0].lower() if "nseindia" in att_f else raw_att.lower()
