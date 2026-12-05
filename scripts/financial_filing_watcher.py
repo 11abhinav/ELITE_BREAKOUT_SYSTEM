@@ -2688,7 +2688,22 @@ class FinancialFilingWatcher:
                     }
 
                     event = self.detect_filing_changes(sym_u, meta_incoming, raw_bytes, run_id=run_ctx.run_id if run_ctx else None, defer_state_save=True)
-                    if event.event_type != FilingEventType.NO_CHANGE:
+                    _needs_bs_enrich = False
+                    if event.event_type == FilingEventType.NO_CHANGE and isinstance(_ldata, list):
+                        for _loc in _ldata:
+                            if not isinstance(_loc, dict):
+                                continue
+                            if (
+                                _normalize_iso_date(_loc.get("period_end_date")) == period_end
+                                and str(_loc.get("statement_type") or "").upper() == st_type
+                                and str(_loc.get("basis") or "").upper() == basis
+                            ):
+                                if (_loc.get("total_equity") is None and item.get("total_equity") is not None) or (
+                                    _loc.get("shares_outstanding") is None and item.get("shares_outstanding") is not None
+                                ):
+                                    _needs_bs_enrich = True
+                                break
+                    if event.event_type != FilingEventType.NO_CHANGE or _needs_bs_enrich:
                         sym_new_events += 1
                         pending_merges.append((item, period_end, st_type, basis))
                         with events_lock:

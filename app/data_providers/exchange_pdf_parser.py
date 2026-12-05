@@ -2890,9 +2890,11 @@ class ExchangePdfParser:
                 score += 40
             if "standalone" in fn or "consolidated" in fn or "results" in fn:
                 score += 15
-            # Prioritize annual / Q4+FY audited filings when recovering missing annuals
+            # Prioritize annual / Q4+FY audited filings & Annual Reports when recovering missing annuals
             _ann_pe = str(ann.get("period_end_date") or ann.get("toDate") or "")
-            if _ann_pe.endswith(("-03-31", "-12-31")) or "annual" in f"{d} {t} {fn}" or "audited" in f"{d} {t}":
+            if "annual report" in d or str(ann.get("statement_type") or "").upper() == "ANNUAL":
+                score += 100
+            elif _ann_pe.endswith(("-03-31", "-12-31")) or "annual" in f"{d} {t} {fn}" or "audited" in f"{d} {t}":
                 score += 35
             # Heavy penalty for advance meeting notices, prior intimations, and investor presentations
             if any(k in d for k in ("meeting of the board of directors of the company is scheduled", "meeting of the board is scheduled", "meeting scheduled", "prior intimation", "notice of board meeting", "board meeting notice")):
@@ -2904,6 +2906,12 @@ class ExchangePdfParser:
             return score
 
         sorted_announcements = sorted(announcements, key=_score_ann, reverse=True)
+        _has_annual_cand = any(
+            str(a.get("statement_type") or "").upper() == "ANNUAL"
+            or "annual report" in str(a.get("desc") or "").lower()
+            for a in sorted_announcements if isinstance(a, dict)
+        )
+        _max_pdf_downloads = 6 if _has_annual_cand else 4
         downloaded_pdf_count = 0
         download_failed_count = 0
 
@@ -2911,8 +2919,8 @@ class ExchangePdfParser:
             if not isinstance(ann, dict):
                 continue
 
-            # Check up to top 4 scored announcement attachments
-            if downloaded_pdf_count >= 4:
+            # Check up to top scored announcement attachments
+            if downloaded_pdf_count >= _max_pdf_downloads:
                 break
 
             att_file = str(ann.get("attchmntFile") or ann.get("attachmentUrl") or "").strip()
