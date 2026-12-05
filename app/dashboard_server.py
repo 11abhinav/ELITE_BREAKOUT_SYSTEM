@@ -4110,64 +4110,34 @@ def api_admin_remove_stale_stock():
 @csrf.exempt
 def api_admin_prune_unqualified_universe():
     """
-    Data-driven Option 1 enforcement: finds all APPROVED universe symbols lacking >=1 valid
-    FY-end ANNUAL filing with balance-sheet equity, demotes them to PENDING_ANNUAL_HISTORY,
+    Data-driven Option 1 enforcement: finds all non-FRESH universe symbols lacking >=1 valid
+    annual filing (latest_annual_period empty), demotes them to PENDING_ANNUAL_HISTORY,
     and prunes them from cooloff, clean universe JSON, and canonical_pit_rebuilt.
     """
     try:
-        import pandas as _pd
-        from database import demote_unqualified_universe_symbols, download_parquet_from_db
-        from live_fundamental_scanner import ApprovedUniverseRegistry
-        from stock_analyzer import has_qualifying_annual_pit
+        from database import demote_unqualified_universe_symbols, get_unified_stock_data_health_audit
 
         req_json = request.get_json(silent=True) or {}
         dry_run = bool(req_json.get("dry_run", False))
 
-        approved = sorted(ApprovedUniverseRegistry().approved_symbols or [])
-        base_data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
-        snap_path = os.path.join(base_data_dir, "canonical_pit_rebuilt.parquet")
-        if not os.path.exists(snap_path):
-            try:
-                download_parquet_from_db("canonical_pit_rebuilt", snap_path)
-            except Exception:
-                pass
-        snap_df = _pd.read_parquet(snap_path) if os.path.exists(snap_path) else _pd.DataFrame()
-        snap_map = {}
-        if snap_df is not None and not snap_df.empty and "symbol" in snap_df.columns:
-            for _, row in snap_df.iterrows():
-                su = str(row.get("symbol") or "").strip().upper()
-                if su:
-                    snap_map[su] = row
-
-        data_dir = os.path.join(base_data_dir, "pit_raw_filings")
-        universe_to_check = sorted(set(approved) | set(snap_map.keys()))
+        stale_stocks, fresh_stocks = get_unified_stock_data_health_audit(limit_fresh=2000, force=False)
+        fresh_set = {str(st.get("symbol") or "").strip().upper() for st in (fresh_stocks or []) if st.get("symbol")}
         unqualified = []
-        for sym in universe_to_check:
-            row = snap_map.get(sym)
-            if row is not None:
-                ann_cnt = row.get("annual_filing_count")
-                ann_per = str(row.get("latest_annual_period") or "").strip()
-                has_ann_cnt = ann_cnt is not None and not _pd.isna(ann_cnt) and int(float(ann_cnt)) > 0
-                has_ann_per = bool(ann_per)
-                has_roce = any(row.get(k) is not None and not _pd.isna(row.get(k)) for k in ("roce", "roce_5y_avg", "roe"))
-                has_de = (row.get("debt_to_equity") is not None and not _pd.isna(row.get("debt_to_equity"))) or bool(row.get("is_bfsi"))
-                if has_ann_cnt and has_ann_per and has_roce and has_de:
-                    continue
-                if has_ann_cnt and has_ann_per:
-                    raw_path = os.path.join(data_dir, f"{sym}.json")
-                    if os.path.exists(raw_path) and has_qualifying_annual_pit(sym):
-                        continue
-            else:
-                raw_path = os.path.join(data_dir, f"{sym}.json")
-                if os.path.exists(raw_path) and has_qualifying_annual_pit(sym):
-                    continue
-            unqualified.append(sym)
+        for st in (stale_stocks or []):
+            sym = str(st.get("symbol") or "").strip().upper()
+            if not sym or sym in fresh_set:
+                continue
+            ann_per = str(st.get("latest_annual_period") or "").strip()
+            if not ann_per:
+                unqualified.append(sym)
+        unqualified = sorted(set(unqualified))
+        total_checked = len(fresh_set) + len(stale_stocks or [])
 
         if dry_run:
             return jsonify({
                 "status": "success",
                 "dry_run": True,
-                "approved_checked": len(universe_to_check),
+                "approved_checked": total_checked,
                 "unqualified_count": len(unqualified),
                 "unqualified_symbols": unqualified,
             })
@@ -4177,7 +4147,7 @@ def api_admin_prune_unqualified_universe():
         return jsonify({
             "status": "success",
             "dry_run": False,
-            "approved_checked": len(universe_to_check),
+            "approved_checked": total_checked,
             "unqualified_count": len(unqualified),
             "data": res,
         })
