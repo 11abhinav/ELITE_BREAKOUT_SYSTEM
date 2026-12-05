@@ -44,37 +44,31 @@ def _load_bulk_split_map(force: bool = False) -> Dict[str, List]:
     if not force and _BULK_SPLIT_MAP and (now - _BULK_SPLIT_MAP_TS) < _BULK_SPLIT_MAP_TTL:
         return _BULK_SPLIT_MAP
 
-    # Cold start: kick off background load, return empty dict immediately
-    if not _BULK_SPLIT_MAP and not force:
-        with _bulk_load_lock:
-            if not _bulk_load_bg_started:
-                _bulk_load_bg_started = True
-                _threading.Thread(target=_load_bulk_split_map, kwargs={"force": True}, daemon=True, name="bulk-split-loader").start()
-                logger.info("[CorporateActions] Bulk split map loading in background thread...")
-        return _BULK_SPLIT_MAP  # empty dict — CorporateActionContributor returns no badge this request
-
-    # Foreground load (force=True from CorporateEventCache pre-warm or background thread)
-    try:
-        init_corporate_actions_db()
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT symbol, ex_date, split_factor FROM corporate_actions_history "
-                    "WHERE split_factor > 1.0 ORDER BY ex_date ASC"
-                )
-                rows = cur.fetchall() or []
-        new_map: Dict[str, List] = {}
-        for r in rows:
-            sym = str(r[0]).strip().upper()
-            ex_date = r[1]
-            factor = float(r[2]) if r[2] else 1.0
-            if factor > 1.0:
-                new_map.setdefault(sym, []).append((ex_date, factor))
-        _BULK_SPLIT_MAP = new_map
-        _BULK_SPLIT_MAP_TS = time.monotonic()
-        logger.info(f"[CorporateActions] Bulk split map loaded: {len(new_map)} symbols with splits")
-    except Exception as e:
-        logger.debug(f"[CorporateActions] Bulk split map load warning: {e}")
+    # Cold start: serialize synchronous load so callers never receive an unadjusted 1.0 split factor
+    with _bulk_load_lock:
+        if not force and _BULK_SPLIT_MAP_TS > 0 and (now - _BULK_SPLIT_MAP_TS) < _BULK_SPLIT_MAP_TTL:
+            return _BULK_SPLIT_MAP
+        try:
+            init_corporate_actions_db()
+            with get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT symbol, ex_date, split_factor FROM corporate_actions_history "
+                        "WHERE split_factor > 1.0 ORDER BY ex_date ASC"
+                    )
+                    rows = cur.fetchall() or []
+            new_map: Dict[str, List] = {}
+            for r in rows:
+                sym = str(r[0]).strip().upper()
+                ex_date = r[1]
+                factor = float(r[2]) if r[2] else 1.0
+                if factor > 1.0:
+                    new_map.setdefault(sym, []).append((ex_date, factor))
+            _BULK_SPLIT_MAP = new_map
+            _BULK_SPLIT_MAP_TS = time.monotonic()
+            logger.info(f"[CorporateActions] Bulk split map loaded: {len(new_map)} symbols with splits")
+        except Exception as e:
+            logger.debug(f"[CorporateActions] Bulk split map load warning: {e}")
 
     return _BULK_SPLIT_MAP
 
@@ -254,7 +248,8 @@ def adjust_trade_for_corporate_actions(trade: dict) -> dict:
     # Use bulk map (RAM) instead of per-symbol DB query
     factor = get_bulk_split_factor(sym, entry_d, exit_d)
     if factor <= 1.0:
-        trade["_corporate_actions_adjusted"] = True
+        if _BULK_SPLIT_MAP_TS > 0:
+            trade["_corporate_actions_adjusted"] = True
         trade["split_factor"] = 1.0
         return trade
 

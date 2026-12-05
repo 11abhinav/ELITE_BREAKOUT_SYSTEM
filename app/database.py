@@ -9415,7 +9415,7 @@ def close_position_atomic(
                                         pnl_rs     = %s,
                                         pnl_pct    = %s
                                     WHERE id = %s
-                                      AND status IN ('OPEN', 'ACTIVE')
+                                      AND status IN ('OPEN', 'ACTIVE', 'PARTIAL_WIN_1', 'PARTIAL_WIN_2', 'SELL_REVIEW', 'TRAILING')
                                 """, (final_st, exit_price, now, exit_reason, exit_reason, pnl_rs, pnl_pct, r_id))
                             else:
                                 cur.execute("""
@@ -9430,7 +9430,7 @@ def close_position_atomic(
                                     WHERE symbol = %s
                                       AND scanner IN ('FUNDAMENTAL', 'QUALITY_COMPOUNDER', 'QUALITY_COMPOUNDER_VALUE_V2_FINAL', 'QUALITY_VALUE_RECOVERY', 'QUALITY_VALUE_RECOVERY_WEALTH_V1')
                                       AND record_type = 'ALERT_EVENT'
-                                      AND status IN ('OPEN', 'ACTIVE')
+                                      AND status IN ('OPEN', 'ACTIVE', 'PARTIAL_WIN_1', 'PARTIAL_WIN_2', 'SELL_REVIEW', 'TRAILING')
                                 """, (final_st, exit_price, now, exit_reason, exit_reason, pnl_rs, pnl_pct, symbol))
 
                             if cur.rowcount >= 1:
@@ -17125,7 +17125,7 @@ def save_v2_candidate_alert(candidate: Dict[str, Any]) -> Tuple[bool, str]:
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT id, status, watchlist_state, alert_date FROM alerts
-                WHERE symbol = %s AND scanner = %s AND record_type = 'ALERT_EVENT' AND status IN ('OPEN', 'ACTIVE')
+                WHERE symbol = %s AND scanner = %s AND record_type = 'ALERT_EVENT' AND status IN ('OPEN', 'ACTIVE', 'PARTIAL_WIN_1', 'PARTIAL_WIN_2', 'SELL_REVIEW', 'TRAILING')
                 ORDER BY alert_time DESC LIMIT 1
             """, (sym, scanner_name))
             row = cur.fetchone()
@@ -17205,7 +17205,7 @@ def save_v2_candidate_alert(candidate: Dict[str, Any]) -> Tuple[bool, str]:
                     updated_at = NOW()
                 -- [D6 FIX: TERMINAL STATE PROTECTION]
                 -- Only update non-terminal rows. WIN/LOSS/CLOSED rows must never be reopened.
-                WHERE alerts.status IN ('OPEN', 'ACTIVE')
+                WHERE alerts.status IN ('OPEN', 'ACTIVE', 'PARTIAL_WIN_1', 'PARTIAL_WIN_2', 'SELL_REVIEW', 'TRAILING')
                 RETURNING id, (xmax = 0) AS is_insert
             """, (
                 sym,
@@ -17240,7 +17240,7 @@ def save_v2_candidate_alert(candidate: Dict[str, Any]) -> Tuple[bool, str]:
             ))
             row_res = cur.fetchone()
             alert_id = row_res[0] if row_res else None
-            is_insert = row_res[1] if row_res else True
+            is_insert = bool(row_res[1]) if row_res else False
             conn.commit()
 
             if alert_id is not None:

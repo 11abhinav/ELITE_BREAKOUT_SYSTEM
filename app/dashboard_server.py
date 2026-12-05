@@ -1803,7 +1803,7 @@ def _build_instant_performance_fallback():
         judged = [t for t in trades if t["status"] in ("WIN", "LOSS", "CLOSED")]
         winners = [t for t in judged if t["status"] == "WIN" or (t.get("pnl_pct") or 0.0) > 0]
         losers = [t for t in judged if t["status"] == "LOSS" or (t.get("pnl_pct") or 0.0) <= 0]
-        open_p = [t for t in trades if t["status"] == "OPEN"]
+        open_p = [t for t in trades if t["status"] in ("OPEN", "ACTIVE", "PARTIAL_WIN_1", "PARTIAL_WIN_2", "SELL_REVIEW", "TRAILING")]
 
         wr = round(len(winners) / max(1, len(judged)) * 100, 1) if judged else 0.0
 
@@ -2104,7 +2104,10 @@ def _build_performance_payload(force_rebuild: bool, client_etag: str = None, bui
                                 tr["exit_price"] = None
                     if "summary" in perf_dict and isinstance(perf_dict["summary"], dict):
                         perf_dict["summary"]["total_alerts"] = len(perf_dict["trades"])
-                        perf_dict["summary"]["open_positions"] = len([t for t in perf_dict["trades"] if t.get("status") == "OPEN"])
+                        perf_dict["summary"]["open_positions"] = len([
+                            t for t in perf_dict["trades"]
+                            if t.get("status") in ("OPEN", "ACTIVE", "PARTIAL_WIN_1", "PARTIAL_WIN_2", "SELL_REVIEW", "TRAILING")
+                        ])
                     for mt in missing_trades:
                         sc = normalize_scanner_name(mt.get("scanner") or "UNKNOWN")
                         perf_dict.setdefault("by_scanner", {}).setdefault(sc, {"total": 0, "wins": 0, "losses": 0, "open": 0, "win_rate": 0.0})

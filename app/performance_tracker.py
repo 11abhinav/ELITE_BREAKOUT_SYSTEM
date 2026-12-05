@@ -1627,14 +1627,6 @@ def recalculate_specific_alerts(alert_ids: list[int]) -> list[dict]:
         except Exception as _pj_err:
             logger.debug(f"Could not write PERF_JSON_PATH on disk: {_pj_err}")
 
-        perf_json_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "performance_data.json")
-        try:
-            os.makedirs(os.path.dirname(perf_json_path), exist_ok=True)
-            with open(perf_json_path, "w") as pf:
-                pf.write(payload_str)
-        except Exception as _f_err:
-            logger.warning(f"Could not write performance_data.json directly: {_f_err}")
-
         try:
             from dashboard_server import invalidate_performance_cache
             invalidate_performance_cache()
