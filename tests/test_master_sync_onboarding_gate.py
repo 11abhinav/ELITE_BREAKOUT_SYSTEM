@@ -25,10 +25,10 @@ def test_has_qualifying_annual_pit_blocks_quarterly_only(tmp_path):
 def test_has_qualifying_annual_pit_blocks_mislabeled_interim_annual(tmp_path):
     raw_dir = tmp_path / "data" / "pit_raw_filings"
     raw_dir.mkdir(parents=True)
-    # Mislabeled -06-30 ANNUAL without FY-end (-03-31 / -12-31) must NOT qualify
+    # Mislabeled -09-30 ANNUAL must NOT qualify
     (raw_dir / "MISLABELED.json").write_text(json.dumps([
         {
-            "period_end_date": "2026-06-30",
+            "period_end_date": "2026-09-30",
             "statement_type": "ANNUAL",
             "operating_profit": 50.0,
             "total_equity": 300.0,
@@ -72,3 +72,4 @@ def test_approved_universe_registry_excludes_pending_annual(tmp_path, monkeypatc
         reg = ApprovedUniverseRegistry()
     assert "VALIDCO" in reg.approved_symbols
     assert "RECENTIPO" not in reg.approved_symbols
+

@@ -4142,21 +4142,25 @@ def api_admin_prune_unqualified_universe():
         data_dir = os.path.join(base_data_dir, "pit_raw_filings")
         unqualified = []
         for sym in approved:
-            raw_path = os.path.join(data_dir, f"{sym}.json")
-            if os.path.exists(raw_path):
-                if not has_qualifying_annual_pit(sym):
-                    unqualified.append(sym)
-                continue
             row = snap_map.get(sym)
-            if row is None:
-                unqualified.append(sym)
-                continue
-            ann_cnt = row.get("annual_filing_count")
-            ann_per = str(row.get("latest_annual_period") or "").strip()
-            has_ann_cnt = ann_cnt is not None and not _pd.isna(ann_cnt) and int(float(ann_cnt)) > 0
-            has_ann_per = ann_per.endswith("-03-31") or ann_per.endswith("-12-31")
-            if not (has_ann_cnt and has_ann_per):
-                unqualified.append(sym)
+            if row is not None:
+                ann_cnt = row.get("annual_filing_count")
+                ann_per = str(row.get("latest_annual_period") or "").strip()
+                has_ann_cnt = ann_cnt is not None and not _pd.isna(ann_cnt) and int(float(ann_cnt)) > 0
+                has_ann_per = bool(ann_per)
+                has_roce = any(row.get(k) is not None and not _pd.isna(row.get(k)) for k in ("roce", "roce_5y_avg", "roe"))
+                has_de = (row.get("debt_to_equity") is not None and not _pd.isna(row.get("debt_to_equity"))) or bool(row.get("is_bfsi"))
+                if has_ann_cnt and has_ann_per and has_roce and has_de:
+                    continue
+                if has_ann_cnt and has_ann_per:
+                    raw_path = os.path.join(data_dir, f"{sym}.json")
+                    if os.path.exists(raw_path) and has_qualifying_annual_pit(sym):
+                        continue
+            else:
+                raw_path = os.path.join(data_dir, f"{sym}.json")
+                if os.path.exists(raw_path) and has_qualifying_annual_pit(sym):
+                    continue
+            unqualified.append(sym)
 
         if dry_run:
             return jsonify({

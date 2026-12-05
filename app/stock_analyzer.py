@@ -515,11 +515,11 @@ def has_qualifying_annual_pit(sym_u: str, base_dir: str = None) -> bool:
             pend = str(r.get("period_end_date") or r.get("period_end") or "").strip()
             if stype != "ANNUAL":
                 continue
-            # Reject mislabeled interim periods (e.g. -06-30 / -09-30 tagged ANNUAL)
-            if pend and not (pend.endswith("-03-31") or pend.endswith("-12-31")):
+            # Reject mislabeled Q2 (-09-30) interim periods tagged ANNUAL
+            if pend and not (pend.endswith("-03-31") or pend.endswith("-12-31") or pend.endswith("-06-30")):
                 continue
-            has_bs = (r.get("total_equity") is not None) or (r.get("roce") is not None) or (r.get("roe") is not None)
-            has_pl = (r.get("operating_profit") is not None) or (r.get("ebit") is not None) or (r.get("net_profit") is not None)
+            has_bs = any(r.get(k) is not None for k in ("total_equity", "equity", "shareholders_equity", "net_worth", "roce", "roe"))
+            has_pl = any(r.get(k) is not None for k in ("operating_profit", "ebit", "net_profit", "revenue"))
             if has_bs and has_pl:
                 return True
         return False
