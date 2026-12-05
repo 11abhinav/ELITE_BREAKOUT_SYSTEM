@@ -258,7 +258,7 @@ def sync_nse_corporate_actions(symbol: str) -> List[Dict[str, Any]]:
         except ImportError:
             from data_providers.nse_xbrl_provider import NseXbrlProvider
         prov = NseXbrlProvider()
-        data = prov._nse_get_json(url, symbol=sym, timeout=15)
+        data = prov._get(url, symbol=sym, timeout=15)
         if isinstance(data, list):
             rows_raw = data
         elif isinstance(data, dict) and isinstance(data.get("data"), list):

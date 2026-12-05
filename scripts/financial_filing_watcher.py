@@ -2343,10 +2343,25 @@ class FinancialFilingWatcher:
                 # STRICT GOVERNANCE INVARIANT:
                 # Activated ONLY IF BOTH NSE and BSE failed to provide structured XML for a given period.
                 # If valid XML exists for a period on NSE or BSE, or if already attempted via direct sweep, do not re-run.
+                _combined_annual_years: Set[int] = set()
+                for _it in (list(raw_filings_list) + (list(_ldata) if isinstance(_ldata, list) else [])):
+                    if isinstance(_it, dict) and (_it.get("revenue") is not None or _it.get("net_profit") is not None):
+                        _pe = _normalize_iso_date(_it.get("period_end_date") or _it.get("toDate"))
+                        if _pe and classify_statement_type(str(_it.get("statement_type") or _it.get("period") or "").upper(), period_end_date=_pe) == "ANNUAL":
+                            try:
+                                _combined_annual_years.add(int(_pe[:4]))
+                            except Exception:
+                                pass
+                still_needs_annual_pdf = bool(
+                    (needs_5y_annual_backfill and len(_combined_annual_years) < 6)
+                    or has_intermediate_gap
+                    or has_missing_bs_facts
+                )
                 should_run_tier3_pdf = bool(
                     not direct_sweep_success
                     and (
                         needs_recent_annual_fallback
+                        or still_needs_annual_pdf
                         or (not has_latest_concluded_facts and not has_latest_concluded_quarter)
                         or (not has_structured_facts and (needs_bootstrap or not market_sweep_ok))
                     )
@@ -2403,8 +2418,11 @@ class FinancialFilingWatcher:
                         if nse_prov and (needs_5y_annual_backfill or has_intermediate_gap or has_missing_bs_facts or not has_recent_annual_anywhere):
                             try:
                                 _ar_url = f"https://www.nseindia.com/api/annual-reports?index=equities&symbol={sym_u}"
-                                _ar_json = nse_prov._nse_get_json(_ar_url, symbol=sym_u, timeout=15)
+                                _ar_json = nse_prov._get(_ar_url, symbol=sym_u, timeout=15)
                                 _ar_items = _ar_json.get("data", []) if isinstance(_ar_json, dict) else (_ar_json if isinstance(_ar_json, list) else [])
+                                _covered_ar_years = {int(p[:4]) for p in covered_annual_periods if len(p) >= 4 and p[:4].isdigit()}
+                                _is_dec_fy = any(p.endswith("-12-31") for p in covered_annual_periods)
+                                _fy_suffix = "-12-31" if _is_dec_fy else "-03-31"
                                 for _ar in _ar_items:
                                     if not isinstance(_ar, dict):
                                         continue
@@ -2413,8 +2431,8 @@ class FinancialFilingWatcher:
                                     _from_yr = str(_ar.get("fromYr") or _ar.get("from_yr") or "").strip()
                                     if not _fn or not _to_yr.isdigit():
                                         continue
-                                    _ar_pend = f"{_to_yr}-03-31"
-                                    if _ar_pend >= min_cutoff and _ar_pend not in covered_annual_periods:
+                                    _ar_pend = f"{_to_yr}{_fy_suffix}"
+                                    if _ar_pend >= min_cutoff and int(_to_yr) not in _covered_ar_years:
                                         candidate_anns.append({
                                             "attchmntFile": _fn,
                                             "desc": f"Annual Report FY {_from_yr}-{_to_yr} Audited Financial Results",

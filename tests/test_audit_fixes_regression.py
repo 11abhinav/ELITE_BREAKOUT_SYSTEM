@@ -225,3 +225,42 @@ def test_get_connection_pool_ping_slots_connection(monkeypatch):
         assert fake_conn.ping_count == 1
 
 
+def test_sync_nse_corporate_actions_uses_get():
+    """sync_nse_corporate_actions must call NseXbrlProvider._get (not non-existent _nse_get_json)."""
+    from unittest.mock import patch
+    from app import corporate_actions
+    from app.data_providers.nse_xbrl_provider import NseXbrlProvider
+
+    assert hasattr(NseXbrlProvider, "_get")
+    registered = []
+    sample_ca = [
+        {"exDate": "02-Feb-2024", "subject": "Bonus 5:1"},
+        {"exDate": "22-Sep-2025", "subject": "Bonus 2:1"},
+    ]
+    with patch.object(NseXbrlProvider, "_get", return_value=sample_ca) as mock_get, \
+         patch.object(corporate_actions, "register_corporate_action", side_effect=lambda *a, **kw: registered.append((a, kw))):
+        synced = corporate_actions.sync_nse_corporate_actions("SANDUMA")
+    assert mock_get.called
+    assert len(synced) == 2
+    assert synced[0]["adjustment_factor"] == 6.0
+    assert synced[1]["adjustment_factor"] == 3.0
+
+
+def test_unwrap_pdf_bytes_handles_zip_and_raw_pdf():
+    """NSE older annual reports (2020-2023) are .zip archives containing a PDF; _unwrap_pdf_bytes must extract it."""
+    import io
+    import zipfile
+    from app.data_providers.exchange_pdf_parser import _unwrap_pdf_bytes
+
+    raw_pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF"
+    assert _unwrap_pdf_bytes(raw_pdf) == raw_pdf
+    assert _unwrap_pdf_bytes(b"%PDF-1.4\ntruncated") is None
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("readme.txt", "hello")
+        zf.writestr("AR_2021_2022.pdf", raw_pdf)
+    assert _unwrap_pdf_bytes(buf.getvalue()) == raw_pdf
+
+
+

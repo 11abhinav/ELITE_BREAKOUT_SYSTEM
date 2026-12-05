@@ -24,6 +24,7 @@ import time
 import shutil
 import hashlib
 import logging
+import zipfile
 import subprocess
 import tempfile
 from datetime import datetime
@@ -55,6 +56,31 @@ _HAS_PDFTOPPM = bool(shutil.which("pdftoppm"))
 # Concurrency semaphores: cap simultaneous heavy PDF parses on cloud containers to prevent CPU/RAM thrash
 _DOWNLOAD_SEMAPHORE = threading.Semaphore(12)
 _PARSE_SEMAPHORE = threading.Semaphore(int(os.getenv("PDF_PARSE_CONCURRENCY", "4")))
+
+
+def _unwrap_pdf_bytes(raw_bytes: bytes, ceiling_bytes: int = 50 * 1024 * 1024) -> Optional[bytes]:
+    """Return valid PDF bytes from raw %PDF content or a PK ZIP archive containing a PDF."""
+    if not raw_bytes or len(raw_bytes) > ceiling_bytes:
+        return None
+    if raw_bytes.startswith(b"%PDF"):
+        return raw_bytes if b"%%EOF" in raw_bytes[-8192:] else None
+    if raw_bytes.startswith(b"PK"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                pdf_infos = [info for info in zf.infolist() if info.filename.lower().endswith(".pdf") and info.file_size > 0]
+                if not pdf_infos:
+                    return None
+                # Pick the largest PDF in the archive (typically the main Annual Report / Financial Results)
+                pdf_infos.sort(key=lambda i: i.file_size, reverse=True)
+                for info in pdf_infos:
+                    if info.file_size > ceiling_bytes:
+                        continue
+                    extracted = zf.read(info.filename)
+                    if extracted.startswith(b"%PDF") and b"%%EOF" in extracted[-8192:]:
+                        return extracted
+        except Exception:
+            return None
+    return None
 
 
 def _extract_pdf_pages_fast(pdf_path: str, max_pages: int = 20, timeout: float = 8.0) -> Optional[Dict[int, str]]:
@@ -1057,7 +1083,7 @@ class ExchangePdfParser:
         unrelated large documents.
         """
         pdf_url_low = str(pdf_url or "").lower()
-        if not pdf_url or not (".pdf" in pdf_url_low or "annpdfopen" in pdf_url_low):
+        if not pdf_url or not (".pdf" in pdf_url_low or ".zip" in pdf_url_low or "annpdfopen" in pdf_url_low):
             return None
 
         is_result = is_financial_result_announcement(announcement_metadata, pdf_url)
@@ -1094,19 +1120,20 @@ class ExchangePdfParser:
             if fetch_via_scraperapi and get_scraper_api_key():
                 try:
                     s_resp = fetch_via_scraperapi(pdf_url, timeout=(40 if is_result else 18), country_code="in")
-                    if s_resp is not None and s_resp.status_code == 200 and s_resp.content and s_resp.content.startswith(b"%PDF"):
-                        if len(s_resp.content) <= ceiling_bytes and b"%%EOF" in s_resp.content[-2048:]:
+                    if s_resp is not None and s_resp.status_code == 200 and s_resp.content:
+                        _pdf_s = _unwrap_pdf_bytes(s_resp.content, ceiling_bytes)
+                        if _pdf_s is not None:
                             _tmp_pdf = f"{cache_path}.tmp.{os.getpid()}_{threading.get_ident()}"
                             with open(_tmp_pdf, "wb") as f_out:
-                                f_out.write(s_resp.content)
+                                f_out.write(_pdf_s)
                             os.replace(_tmp_pdf, cache_path)
-                            logger.info(f"✅ [PDF:SCRAPERAPI] Downloaded exchange PDF {base_name} ({len(s_resp.content)} bytes, is_result={is_result})")
-                            return s_resp.content
+                            logger.info(f"✅ [PDF:SCRAPERAPI] Downloaded exchange PDF {base_name} ({len(_pdf_s)} bytes, is_result={is_result})")
+                            return _pdf_s
                         elif len(s_resp.content) > ceiling_bytes:
                             logger.warning(f"[PDF_PARSER] Skipping PDF {base_name}: ScraperAPI size {len(s_resp.content)/1024/1024:.1f}MB exceeds limit.")
                             return None
                         else:
-                            logger.warning(f"[PDF_PARSER] ScraperAPI download for {base_name} truncated ({len(s_resp.content)} bytes, missing %%EOF).")
+                            logger.warning(f"[PDF_PARSER] ScraperAPI download for {base_name} truncated/invalid ({len(s_resp.content)} bytes).")
                 except Exception as s_err:
                     logger.debug(f"[PDF_PARSER] ScraperAPI download failed for {base_name}: {s_err}")
 
@@ -1220,34 +1247,37 @@ class ExchangePdfParser:
                     content = content + b"".join(_extra)
 
                 # If requests session failed on direct stream or Range, try one clean Chrome-impersonated curl_cffi full fetch
-                if (not content.startswith(b"%PDF") or b"%%EOF" not in content[-8192:]) and _cffi_rng_reqs is not None:
+                _direct_pdf = _unwrap_pdf_bytes(content, ceiling_bytes)
+                if _direct_pdf is None and _cffi_rng_reqs is not None:
                     try:
                         _cr_full = _cffi_rng_reqs.get(pdf_url, headers=_HEADERS, impersonate="chrome", timeout=(12, 90))
-                        if _cr_full.status_code == 200 and _cr_full.content and _cr_full.content.startswith(b"%PDF"):
-                            if len(_cr_full.content) <= ceiling_bytes and b"%%EOF" in _cr_full.content[-8192:]:
+                        if _cr_full.status_code == 200 and _cr_full.content:
+                            _direct_pdf = _unwrap_pdf_bytes(_cr_full.content, ceiling_bytes)
+                            if _direct_pdf is not None:
                                 content = _cr_full.content
                     except Exception as _cffi_err:
                         logger.debug(f"[PDF_PARSER] curl_cffi fallback failed for {base_name}: {_cffi_err}")
 
-                if content.startswith(b"%PDF"):
-                    if b"%%EOF" in content[-8192:]:
-                        with open(cache_path, "wb") as f_out:
-                            f_out.write(content)
-                        logger.info(f"✅ [PDF:DIRECT] Downloaded exchange PDF {base_name} ({len(content)} bytes, is_result={is_result})")
-                        return content
-                    else:
-                        # Last-resort ScraperAPI retry with extended timeout for >8MB result PDFs truncated by Akamai
-                        if is_result and fetch_via_scraperapi and get_scraper_api_key():
-                            try:
-                                s_resp2 = fetch_via_scraperapi(pdf_url, timeout=65, country_code="in")
-                                if s_resp2 is not None and s_resp2.status_code == 200 and s_resp2.content and s_resp2.content.startswith(b"%PDF") and len(s_resp2.content) <= ceiling_bytes and b"%%EOF" in s_resp2.content[-8192:]:
+                if _direct_pdf is not None:
+                    with open(cache_path, "wb") as f_out:
+                        f_out.write(_direct_pdf)
+                    logger.info(f"✅ [PDF:DIRECT] Downloaded exchange PDF {base_name} ({len(_direct_pdf)} bytes, is_result={is_result})")
+                    return _direct_pdf
+                elif content.startswith(b"%PDF"):
+                    # Last-resort ScraperAPI retry with extended timeout for >8MB result PDFs truncated by Akamai
+                    if is_result and fetch_via_scraperapi and get_scraper_api_key():
+                        try:
+                            s_resp2 = fetch_via_scraperapi(pdf_url, timeout=65, country_code="in")
+                            if s_resp2 is not None and s_resp2.status_code == 200 and s_resp2.content:
+                                _pdf_s2 = _unwrap_pdf_bytes(s_resp2.content, ceiling_bytes)
+                                if _pdf_s2 is not None:
                                     with open(cache_path, "wb") as f_out:
-                                        f_out.write(s_resp2.content)
-                                    logger.info(f"✅ [PDF:SCRAPERAPI_RETRY] Downloaded large exchange PDF {base_name} ({len(s_resp2.content)} bytes)")
-                                    return s_resp2.content
-                            except Exception:
-                                pass
-                        logger.warning(f"[PDF_PARSER] Direct download for {base_name} truncated ({len(content)} bytes, missing %%EOF).")
+                                        f_out.write(_pdf_s2)
+                                    logger.info(f"✅ [PDF:SCRAPERAPI_RETRY] Downloaded large exchange PDF {base_name} ({len(_pdf_s2)} bytes)")
+                                    return _pdf_s2
+                        except Exception:
+                            pass
+                    logger.warning(f"[PDF_PARSER] Direct download for {base_name} truncated ({len(content)} bytes, missing %%EOF).")
             except Exception as direct_err:
                 logger.debug(f"[PDF_PARSER] Direct download failed for {base_name}: {direct_err}")
 
