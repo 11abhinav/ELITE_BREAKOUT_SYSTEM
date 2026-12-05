@@ -4140,8 +4140,9 @@ def api_admin_prune_unqualified_universe():
                     snap_map[su] = row
 
         data_dir = os.path.join(base_data_dir, "pit_raw_filings")
+        universe_to_check = sorted(set(approved) | set(snap_map.keys()))
         unqualified = []
-        for sym in approved:
+        for sym in universe_to_check:
             row = snap_map.get(sym)
             if row is not None:
                 ann_cnt = row.get("annual_filing_count")
@@ -4166,7 +4167,7 @@ def api_admin_prune_unqualified_universe():
             return jsonify({
                 "status": "success",
                 "dry_run": True,
-                "approved_checked": len(approved),
+                "approved_checked": len(universe_to_check),
                 "unqualified_count": len(unqualified),
                 "unqualified_symbols": unqualified,
             })
@@ -4176,7 +4177,7 @@ def api_admin_prune_unqualified_universe():
         return jsonify({
             "status": "success",
             "dry_run": False,
-            "approved_checked": len(approved),
+            "approved_checked": len(universe_to_check),
             "unqualified_count": len(unqualified),
             "data": res,
         })
