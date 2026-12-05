@@ -1485,7 +1485,7 @@ class FinancialFilingWatcher:
                     _missing_5y_cagr
                     and _snap_age_f >= 6.0
                     and local_annual_count < 6
-                    and not prev_sym_state.get("historical_backfill_attempted", False)
+                    and (force_backfill or is_targeted_symbol or not prev_sym_state.get("historical_backfill_attempted", False))
                 )
 
                 if (
