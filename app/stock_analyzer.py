@@ -720,6 +720,22 @@ def onboard_qualifying_candidates(max_candidates: int = None, newly_added_master
                 upload_history_bundle_to_db("1d")
             except Exception as _sync_up_err:
                 logger.debug(f"Onboarding DB bundle sync note: {_sync_up_err}")
+            try:
+                try:
+                    from app.price_cache import get_live_prices
+                except ImportError:
+                    from price_cache import get_live_prices
+                get_live_prices(newly_ok)
+            except Exception as _lp_err:
+                logger.debug(f"Onboarding live price pre-warm note: {_lp_err}")
+            try:
+                try:
+                    from app.fundamental_pre_recovery import FundamentalPreRecoveryEngine
+                except ImportError:
+                    from fundamental_pre_recovery import FundamentalPreRecoveryEngine
+                FundamentalPreRecoveryEngine(scanner_name="ONBOARDING").run(target_symbols=newly_ok)
+            except Exception as _pre_err:
+                logger.debug(f"Onboarding pre-recovery note: {_pre_err}")
             if watcher is not None:
                 try:
                     watcher.registry = ApprovedUniverseRegistry()
@@ -727,11 +743,6 @@ def onboard_qualifying_candidates(max_candidates: int = None, newly_added_master
                     watcher.invalidate_and_rebuild_snapshot(symbol=newly_ok)
                 except Exception as _sre:
                     logger.warning(f"⚠️ Onboarding incremental snapshot rebuild notice: {_sre}")
-            try:
-                from app.fundamental_pre_recovery import FundamentalPreRecoveryEngine
-                FundamentalPreRecoveryEngine(scanner_name="ONBOARDING").run(target_symbols=newly_ok)
-            except Exception as _pre_err:
-                logger.debug(f"Onboarding pre-recovery note: {_pre_err}")
             logger.info(f"⚡ [UNIVERSE ONBOARDING REAL-TIME SYNC] Promoted +{len(newly_ok)} stocks into Stock Data Health & Scanners: {newly_ok[:25]}")
 
         # Gate 3a: Promote any candle-validated candidates that ALREADY have local PIT filings immediately

@@ -14909,17 +14909,21 @@ def demote_unqualified_universe_symbols(
     # Clear cooloff rows so demoted symbols don't pollute stale/cooloff metrics
     try:
         with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM stock_cooloff_status WHERE UPPER(symbol) = ANY(%s)", (clean_syms,))
-                result["cooloff_cleared"] = cur.rowcount or 0
-            conn.commit()
+            if not isinstance(conn, DummyConnection):
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM symbol_cooloff_journal WHERE UPPER(symbol) = ANY(%s)", (clean_syms,))
+                    result["cooloff_cleared"] = cur.rowcount or 0
+                conn.commit()
     except Exception as _ce:
         logger.warning(f"[demote_unqualified_universe_symbols] cooloff cleanup notice: {_ce}")
+
+    _base_dir = os.getenv("ELITE_BASE_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    _data_dir = os.path.join(_base_dir, "data")
 
     # Remove from certified_clean_universe_886.json atomically if present
     try:
         import json as _json
-        clean_json_path = os.path.join(DATA_DIR, "certified_clean_universe_886.json")
+        clean_json_path = os.path.join(_data_dir, "certified_clean_universe_886.json")
         if os.path.exists(clean_json_path):
             with open(clean_json_path, "r", encoding="utf-8") as _jf:
                 jdata = _json.load(_jf)
@@ -14939,7 +14943,7 @@ def demote_unqualified_universe_symbols(
 
     # Prune from canonical_pit_rebuilt.parquet and upload updated snapshot to DB parquet_cache
     try:
-        snap_path = os.path.join(DATA_DIR, "canonical_pit_rebuilt.parquet")
+        snap_path = os.path.join(_data_dir, "canonical_pit_rebuilt.parquet")
         if not os.path.exists(snap_path):
             try:
                 download_parquet_from_db("canonical_pit_rebuilt", snap_path)
