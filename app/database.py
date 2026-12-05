@@ -158,6 +158,10 @@ class DummyConnection:
     def __enter__(self): return self
     def __exit__(self, *args): pass
 
+_pool_ping_ts: dict[int, float] = {}
+_pool_ping_lock = threading.Lock()
+
+
 def _get_pool() -> Optional[pool.ThreadedConnectionPool]:
     global _pool, _conn_semaphore
     if _pool is not None:
@@ -217,6 +221,9 @@ def _safe_putconn(p, conn, close: bool = False):
     """
     if p is None or conn is None:
         return
+    if close:
+        with _pool_ping_lock:
+            _pool_ping_ts.pop(id(conn), None)
     try:
         p.putconn(conn, close=close)
     except Exception:
@@ -355,12 +362,20 @@ def get_connection(timeout: int = 5):
                     try:
                         if not conn.closed and conn.info.transaction_status != 0:
                             conn.rollback()
-                        # Throttled pre-ping (max once per 60s per connection) to catch silently closed TCP sockets
+                        # Throttled pre-ping (max once per 60s per connection) to catch silently closed TCP sockets.
+                        # Note: psycopg2.extensions.connection is a C extension without __dict__, so we track
+                        # ping timestamps externally in _pool_ping_ts instead of setting an attribute on conn.
                         _now_ping = time.time()
-                        if (_now_ping - getattr(conn, "_last_pool_ping_ts", 0.0)) > 60.0:
+                        _conn_id = id(conn)
+                        with _pool_ping_lock:
+                            _last_ping = _pool_ping_ts.get(_conn_id, 0.0)
+                        if (_now_ping - _last_ping) > 60.0:
                             with conn.cursor() as _ping_cur:
                                 _ping_cur.execute("/* pool_ping */ SELECT 1;")
-                            conn._last_pool_ping_ts = _now_ping
+                            with _pool_ping_lock:
+                                if len(_pool_ping_ts) > 512:
+                                    _pool_ping_ts.clear()
+                                _pool_ping_ts[_conn_id] = _now_ping
                     except Exception:
                         _safe_putconn(p, conn, close=True)
                         conn = None

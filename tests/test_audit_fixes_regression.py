@@ -159,3 +159,69 @@ def test_parse_nse_ca_subject_and_bonus_dilution():
     assert res.status == DataStatus.VALID
     assert res.share_dilution_3y == 0.0
 
+
+def test_get_connection_pool_ping_slots_connection(monkeypatch):
+    """psycopg2.extensions.connection is a C type without __dict__; pre-ping must not fail with AttributeError."""
+    from unittest.mock import patch
+    from app import database
+
+    class SlotsCursor:
+        __slots__ = ("executed",)
+
+        def __init__(self):
+            self.executed = []
+
+        def execute(self, sql, params=None):
+            self.executed.append(sql)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    class SlotsInfo:
+        __slots__ = ("transaction_status",)
+
+        def __init__(self):
+            self.transaction_status = 0
+
+    class SlotsConn:
+        __slots__ = ("closed", "info", "ping_count")
+
+        def __init__(self):
+            self.closed = 0
+            self.info = SlotsInfo()
+            self.ping_count = 0
+
+        def cursor(self):
+            self.ping_count += 1
+            return SlotsCursor()
+
+        def rollback(self):
+            pass
+
+    fake_conn = SlotsConn()
+
+    class FakePool:
+        maxconn = 5
+
+        def getconn(self):
+            return fake_conn
+
+        def putconn(self, c, close=False):
+            assert close is False
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@localhost:5432/db")
+    database._pool_ping_ts.clear()
+    with patch.object(database, "_get_pool", return_value=FakePool()), \
+         patch("psycopg2.connect", side_effect=AssertionError("Must not fall back to direct emergency connection")):
+        with database.get_connection() as c1:
+            assert c1 is fake_conn
+        assert fake_conn.ping_count == 1
+        # Second checkout within 60s should skip redundant ping
+        with database.get_connection() as c2:
+            assert c2 is fake_conn
+        assert fake_conn.ping_count == 1
+
+
