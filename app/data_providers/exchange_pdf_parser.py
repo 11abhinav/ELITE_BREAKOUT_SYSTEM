@@ -923,7 +923,7 @@ def score_page_content(text: str, _allow_ocr_norm: bool = True) -> Tuple[int, Co
         score -= 75
 
     if _allow_ocr_norm and score < 55 and len(text) < 8000 and any(
-        k in norm_text_lower for k in ("proft", "lncome", "fotal", "staternent", "reven", "earnlng", "particular", "resuits")
+        k in norm_text_lower for k in ("proft", "lncome", "fotal", "staternent", "reven", "earnlng", "resuits")
     ):
         return score_page_content(text, _allow_ocr_norm=False)
 
@@ -1476,7 +1476,7 @@ class ExchangePdfParser:
             sc, b = score_page_content(p_text)
             if sc < 0:
                 non_pnl_pages.add(p_idx)
-            elif _is_garbled_embedded_ocr(p_text):
+            elif total_doc_pages <= 40 and _is_garbled_embedded_ocr(p_text):
                 garbled_pages.add(p_idx)
                 # Garbled financial-statement pages (e.g. broken scanner OCR overlay or rotated P&L table)
                 # must jump ahead of blank/trailing pages for clean 200 DPI OSD RE_OCR.
