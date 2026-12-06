@@ -1319,6 +1319,18 @@ class ExchangePdfParser:
                 self.last_failure_reason[symbol] = ("SEMAPHORE_TIMEOUT", "Parse semaphore busy (>300s wait). Skipping PDF.")
             return []
         tmp_pdf_path: Optional[str] = None
+        _parse_tid = threading.get_ident()
+        def _dump_slow_parse():
+            try:
+                import sys, traceback
+                fr = sys._current_frames().get(_parse_tid)
+                st = "".join(traceback.format_stack(fr)) if fr else "<no frame>"
+                logger.warning(f"⏱️ [PDF_PARSER: SLOW_45S] {symbol} ({len(pdf_bytes)} bytes) stack:\n{st[-1800:]}")
+            except Exception:
+                pass
+        _slow_timer = threading.Timer(45.0, _dump_slow_parse)
+        _slow_timer.daemon = True
+        _slow_timer.start()
         try:
             if _HAS_PDFTOTEXT or (_OCR_AVAILABLE and _HAS_PDFTOPPM):
                 try:
@@ -1342,6 +1354,7 @@ class ExchangePdfParser:
             logger.warning(f"[PDF_PARSER] {symbol}: Error during PDF parsing: {e}")
             return []
         finally:
+            _slow_timer.cancel()
             if tmp_pdf_path and os.path.exists(tmp_pdf_path):
                 try:
                     os.unlink(tmp_pdf_path)
