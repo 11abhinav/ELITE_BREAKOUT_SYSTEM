@@ -348,4 +348,24 @@ def test_unwrap_pdf_bytes_handles_zip_and_raw_pdf():
     assert _unwrap_pdf_bytes(buf.getvalue()) == raw_pdf
 
 
+def test_is_financial_result_announcement_allows_annual_report_zip():
+    """NSE 2020-2023 Annual Reports are AR_*.zip archives; they must pass while generic .zip attachments are skipped."""
+    from app.data_providers.exchange_pdf_parser import is_financial_result_announcement
+
+    ar_ann = {
+        "attchmntFile": "https://nsearchives.nseindia.com/annual_reports/AR_19930_GMBREW_2021_2022_05092022164400.zip",
+        "desc": "Annual Report for FY 2021-22",
+        "statement_type": "ANNUAL",
+        "bse_category": "result",
+    }
+    assert is_financial_result_announcement(ar_ann, ar_ann["attchmntFile"]) is True
+
+    generic_zip = {
+        "attchmntFile": "https://nsearchives.nseindia.com/corporate/press_kit_2024.zip",
+        "desc": "Press kit archive",
+    }
+    assert is_financial_result_announcement(generic_zip, generic_zip["attchmntFile"]) is False
+
+
+
 

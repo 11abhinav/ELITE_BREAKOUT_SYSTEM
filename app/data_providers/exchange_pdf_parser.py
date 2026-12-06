@@ -936,7 +936,13 @@ def is_financial_result_announcement(ann: Optional[Dict[str, Any]], pdf_url: str
     url_fn = os.path.basename(str(pdf_url).split("?")[0]).lower()
     combined = f"{desc} {text} {fn} {url_fn}"
 
-    if url_fn.endswith(".zip") or (fn.endswith(".zip") and ".pdf" not in combined):
+    is_annual_zip = bool(
+        (ann and str(ann.get("statement_type") or "").strip().upper() == "ANNUAL")
+        or "annual report" in combined
+        or "annual_reports" in str(pdf_url).lower()
+        or url_fn.startswith("ar_")
+    )
+    if (url_fn.endswith(".zip") or (fn.endswith(".zip") and ".pdf" not in combined)) and not is_annual_zip:
         return False
 
     has_explicit_fin_keyword = any(k in combined for k in [
