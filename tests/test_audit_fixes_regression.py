@@ -401,6 +401,32 @@ def test_digital_annual_report_skips_ocr_and_tail_scan(monkeypatch):
     assert len(recs) >= 1
 
 
+def test_pdftotext_skips_lazy_pypdf_reader(monkeypatch):
+    """When Poppler pdftotext returns pages, pypdf.PdfReader must not be instantiated on digital PDFs."""
+    from unittest.mock import MagicMock
+    from app.data_providers import exchange_pdf_parser as ep
+
+    pnl_text = (
+        "STATEMENT OF AUDITED FINANCIAL RESULTS FOR THE YEAR ENDED 31ST MARCH 2022\n"
+        "(Rs. in Crores)\n"
+        "Particulars | Year ended 31.03.2022 | Year ended 31.03.2021\n"
+        "Revenue from operations | 372.10 | 280.00\n"
+        "Total Expenses | 350.00 | 265.00\n"
+        "Profit before tax | 22.10 | 15.00\n"
+        "Profit for the period | 7.80 | 11.00\n"
+        "Basic EPS | 5.10 | 7.20\n"
+    )
+    monkeypatch.setattr(ep, "_PDF_READER_CLS", MagicMock(side_effect=AssertionError("PdfReader must stay lazy when pdftotext succeeds")))
+    monkeypatch.setattr(ep, "_HAS_PDFTOTEXT", True)
+    monkeypatch.setattr(ep, "_OCR_AVAILABLE", False)
+    monkeypatch.setattr(ep, "_extract_pdf_pages_fast", lambda *a, **kw: {0: "Cover letter", 1: pnl_text})
+
+    parser = ep.ExchangePdfParser()
+    recs = parser.parse_sebi_reg33_pdf(b"%PDF-1.4\n%%EOF", "HIRECT", {"statement_type": "ANNUAL", "filing_date": "2022-07-14"})
+    assert len(recs) >= 1
+
+
+
 
 
 

@@ -1374,40 +1374,55 @@ class ExchangePdfParser:
         records: List["RawFinancialRecord"] = []
         t_parse_start = time.time()
 
-        try:
-            # Strip trailing garbage bytes after %%EOF to prevent 'negative seek value -1'
-            clean_bytes = pdf_bytes
-            eof_pos = clean_bytes.rfind(b"%%EOF")
-            if eof_pos != -1:
-                clean_bytes = clean_bytes[:eof_pos + 5]
-            reader = _PDF_READER_CLS(io.BytesIO(clean_bytes), strict=False)
-        except Exception:
+        reader = None
+        _reader_failed = False
+
+        def _get_reader():
+            nonlocal reader, _reader_failed
+            if reader is not None or _reader_failed:
+                return reader
             try:
-                reader = _PDF_READER_CLS(io.BytesIO(pdf_bytes), strict=False)
-            except Exception as pdf_err:
-                if hasattr(self, "last_failure_reason"):
-                    self.last_failure_reason[symbol] = (
-                        "PDF_CANNOT_BE_READ",
-                        f"PDF cannot be read (corrupt or invalid PDF structure: {pdf_err}).",
-                    )
-                logger.warning(f"[PDF_PARSER] PDF cannot be read for {symbol}: {pdf_err}")
-                return []
+                clean_bytes = pdf_bytes
+                eof_pos = clean_bytes.rfind(b"%%EOF")
+                if eof_pos != -1:
+                    clean_bytes = clean_bytes[:eof_pos + 5]
+                reader = _PDF_READER_CLS(io.BytesIO(clean_bytes), strict=False)
+            except Exception:
+                try:
+                    reader = _PDF_READER_CLS(io.BytesIO(pdf_bytes), strict=False)
+                except Exception as pdf_err:
+                    _reader_failed = True
+                    if hasattr(self, "last_failure_reason"):
+                        self.last_failure_reason[symbol] = (
+                            "PDF_CANNOT_BE_READ",
+                            f"PDF cannot be read (corrupt or invalid PDF structure: {pdf_err}).",
+                        )
+                    logger.warning(f"[PDF_PARSER] PDF cannot be read for {symbol}: {pdf_err}")
+            return reader
 
-        total_doc_pages = len(reader.pages)
-        max_scan_pages = min(32, total_doc_pages)
+        def _get_page(p_idx: int):
+            r = _get_reader()
+            if r is None:
+                return None
+            return r.pages[p_idx] if 0 <= p_idx < len(r.pages) else None
 
-        # Fast C++ batch page text extraction via Poppler `pdftotext` (~0.1-0.8s, SIGKILL on hang).
-        # For full Annual Reports (>40 pages), scan up to 300 pages so we reach the audited P&L/Balance Sheet.
+        # Fast C++ batch page text extraction via Poppler `pdftotext` (~0.1-0.8s, SIGKILL on hang, zero pypdf xref/GIL overhead).
+        # Run BEFORE pypdf.PdfReader so large/complex Annual Reports don't stall for 45s+ in pure-Python xref/tree flattening.
         cached_page_texts: Dict[int, str] = {}
+        fast_pages = None
         if tmp_pdf_path and _HAS_PDFTOTEXT:
-            _fast_limit = min(300, total_doc_pages) if total_doc_pages > 40 else max_scan_pages
-            fast_pages = _extract_pdf_pages_fast(tmp_pdf_path, max_pages=_fast_limit, timeout=15.0)
+            fast_pages = _extract_pdf_pages_fast(tmp_pdf_path, max_pages=300, timeout=15.0)
             if fast_pages:
-                if total_doc_pages > 40 and len(fast_pages) > max_scan_pages:
-                    max_scan_pages = len(fast_pages)
-                # _extract_pdf_pages_fast already runs `pdftotext -layout` across all pages in one shot;
-                # re-running _extract_page_layout_fast per page spawns up to 300 redundant subprocesses on Annual Reports.
                 cached_page_texts.update(fast_pages)
+
+        if fast_pages:
+            total_doc_pages = len(fast_pages)
+            max_scan_pages = total_doc_pages
+        else:
+            if _get_reader() is None:
+                return []
+            total_doc_pages = len(reader.pages)
+            max_scan_pages = min(32, total_doc_pages)
 
         # Determine document-wide unit and multiplier (explicit patterns only, scanning digital pages beyond cover letters)
         doc_mult = 1.0
@@ -1443,9 +1458,10 @@ class ExchangePdfParser:
                 break
             p_text = cached_page_texts.get(p_idx)
             if p_text is None:
-                p_text = _safe_extract_text(reader.pages[p_idx], timeout=3.5, pdf_path=tmp_pdf_path, page_idx=p_idx)
+                _pg_obj = _get_page(p_idx)
+                p_text = _safe_extract_text(_pg_obj, timeout=3.5, pdf_path=tmp_pdf_path, page_idx=p_idx)
                 if _is_char_fragmented(p_text):
-                    lay_t = _safe_extract_text(reader.pages[p_idx], timeout=3.5, extraction_mode="layout", pdf_path=tmp_pdf_path, page_idx=p_idx)
+                    lay_t = _safe_extract_text(_pg_obj, timeout=3.5, extraction_mode="layout", pdf_path=tmp_pdf_path, page_idx=p_idx)
                     if lay_t and len(lay_t.strip()) >= 50:
                         p_t_clean = lay_t
                         p_text = p_t_clean
@@ -1541,7 +1557,7 @@ class ExchangePdfParser:
                         break
                     ocr_attempted_pages.add(p_idx)
                     ocr_page_text = ""
-                    comp_img = _render_page_image_fast(tmp_pdf_path, p_idx, timeout=20.0, dpi=150, page_size=_page_box_size(reader.pages[p_idx])) if tmp_pdf_path else None
+                    comp_img = _render_page_image_fast(tmp_pdf_path, p_idx, timeout=20.0, dpi=150, page_size=_page_box_size(_get_page(p_idx))) if tmp_pdf_path else None
                     if comp_img is not None:
                         try:
                             if comp_img.width > 1600 or comp_img.height > 2000:
@@ -1552,7 +1568,7 @@ class ExchangePdfParser:
                         except Exception:
                             pass
                     if not ocr_page_text:
-                        page_obj = reader.pages[p_idx]
+                        page_obj = _get_page(p_idx)
                         try:
                             page_images = getattr(page_obj, "images", [])
                         except Exception:
@@ -1641,7 +1657,7 @@ class ExchangePdfParser:
 
         t_start = time.time()
         for page_idx in candidate_page_indices:
-            page = reader.pages[page_idx]
+            page = None
             has_cons = any(r.consolidation == ConsolidationType.CONSOLIDATED for r in records)
             has_std = any(r.consolidation == ConsolidationType.STANDALONE for r in records)
             if has_cons and has_std:
@@ -1664,6 +1680,7 @@ class ExchangePdfParser:
             if page_idx in cached_page_texts:
                 text = cached_page_texts[page_idx]
             else:
+                page = _get_page(page_idx)
                 text = _safe_extract_text(page, timeout=3.5, pdf_path=tmp_pdf_path, page_idx=page_idx)
                 if _is_char_fragmented(text):
                     lay_t = _safe_extract_text(page, timeout=3.5, extraction_mode="layout", pdf_path=tmp_pdf_path, page_idx=page_idx)
@@ -1677,7 +1694,7 @@ class ExchangePdfParser:
                 if (not _is_digital_annual_report) and (not (has_cons and has_std)) and _OCR_AVAILABLE and tmp_pdf_path and page_idx >= 1 and _p3_elapsed < 100.0 and (time.time() - t_parse_start < 125.0):
                     try:
                         ocr_attempted_pages.add(page_idx)
-                        _p3_img = _render_page_image_fast(tmp_pdf_path, page_idx, timeout=20.0, dpi=175, page_size=_page_box_size(page))
+                        _p3_img = _render_page_image_fast(tmp_pdf_path, page_idx, timeout=20.0, dpi=175, page_size=_page_box_size(page or _get_page(page_idx)))
                         _p3_ocr = ""
                         if _p3_img is not None:
                             if _p3_img.width > 1550 or _p3_img.height > 2050:
@@ -1810,7 +1827,7 @@ class ExchangePdfParser:
                     try:
                         ocr_attempted_pages.add(page_idx)
                         _fresh_ocr = ""
-                        _comp_img = _render_page_image_fast(tmp_pdf_path, page_idx, timeout=20.0, dpi=175, page_size=_page_box_size(page))
+                        _comp_img = _render_page_image_fast(tmp_pdf_path, page_idx, timeout=20.0, dpi=175, page_size=_page_box_size(page or _get_page(page_idx)))
                         if _comp_img is not None:
                             if _comp_img.width > 1550 or _comp_img.height > 2050:
                                 _comp_img.thumbnail((1550, 2050))
@@ -2674,7 +2691,7 @@ class ExchangePdfParser:
                     try:
                         p_raw = cached_page_texts.get(p_idx)
                         if p_raw is None:
-                            p_raw = _safe_extract_text(reader.pages[p_idx], timeout=3.5, pdf_path=tmp_pdf_path, page_idx=p_idx)
+                            p_raw = _safe_extract_text(_get_page(p_idx), timeout=3.5, pdf_path=tmp_pdf_path, page_idx=p_idx)
                             cached_page_texts[p_idx] = p_raw
                         if not p_raw or len(p_raw.strip()) < 20:
                             continue
@@ -2754,7 +2771,7 @@ class ExchangePdfParser:
                     break
                 p_txt = cached_page_texts.get(p_idx)
                 if p_txt is None:
-                    p_txt = _safe_extract_text(reader.pages[p_idx], timeout=5.0, pdf_path=tmp_pdf_path, page_idx=p_idx)
+                    p_txt = _safe_extract_text(_get_page(p_idx), timeout=5.0, pdf_path=tmp_pdf_path, page_idx=p_idx)
                     cached_page_texts[p_idx] = p_txt
                 if p_txt:
                     doc_text += "\n" + p_txt
