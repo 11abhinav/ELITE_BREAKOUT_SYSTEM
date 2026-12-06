@@ -1597,6 +1597,8 @@ class NseXbrlProvider:
         period_facts: Dict[Tuple[str, str], Dict[str, Any]] = {}
         # instant_facts: balance_sheet_date -> { facts: {metric: float}, raw_details: {metric: dict} }
         instant_facts: Dict[str, Dict[str, Any]] = {}
+        # aux_share_cap: period_end -> {"paid_up_cr": float, "face_val": float} for Banking XBRL shares fallback
+        aux_share_cap: Dict[str, Dict[str, float]] = {}
 
         for elem in root.iter():
             tag = elem.tag.split("}")[-1]
@@ -1649,6 +1651,17 @@ class NseXbrlProvider:
                 disp_val = norm_val
 
             self.facts_extracted += 1
+
+            # Capture PaidUpValueOfEquityShareCapital & FaceValueOfEquityShareCapital for Banking XBRLs
+            # which omit NumberOfEquityShares and report Capital / FaceValue instead.
+            if tag in ("PaidUpValueOfEquityShareCapital", "FaceValueOfEquityShareCapital") and val_flt > 0:
+                _aux_dt = c["instant"] if c["period_type"] == "INSTANT" else c["end"]
+                if _aux_dt:
+                    _entry = aux_share_cap.setdefault(_aux_dt, {})
+                    if tag == "PaidUpValueOfEquityShareCapital" and norm_val > 0:
+                        _entry["paid_up_cr"] = norm_val
+                    elif tag == "FaceValueOfEquityShareCapital" and val_flt > 0:
+                        _entry["face_val"] = val_flt
 
             # Match against Controlled Taxonomy
             for metric, c_spec in CONTROLLED_TAXONOMY.items():
@@ -1779,6 +1792,12 @@ class NseXbrlProvider:
             sh_out = inst_d.get("facts", {}).get("shares_outstanding")
             if sh_out is None:
                 sh_out = f.get("shares_outstanding")
+            if sh_out is None:
+                _aux = aux_share_cap.get(p_end, {})
+                _pu_cr = _aux.get("paid_up_cr")
+                _fv = _aux.get("face_val")
+                if _pu_cr and _fv and _pu_cr > 0 and _fv > 0:
+                    sh_out = round((float(_pu_cr) * 1e7) / float(_fv), 4)
 
             if "total_equity" in inst_d.get("raw_details", {}):
                 raw_d["total_equity"] = inst_d["raw_details"]["total_equity"]

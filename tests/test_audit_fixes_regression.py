@@ -95,6 +95,46 @@ def test_nse_xbrl_banking_capital_plus_reserves_and_shares(tmp_path):
     assert rec.shares_outstanding == 1610970000.0  # Preserved in raw shares, NOT divided by 1e7
 
 
+def test_nse_xbrl_banking_paid_up_capital_over_face_value_shares(tmp_path):
+    """Banking XBRLs omit NumberOfEquityShares and report PaidUpValueOfEquityShareCapital / FaceValueOfEquityShareCapital."""
+    from app.data_providers.nse_xbrl_provider import NseXbrlProvider
+
+    xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance"
+                xmlns:in-bse-fin="http://www.bseindia.com/xbrl/fin/2020-03-31/in-bse-fin">
+      <xbrli:context id="C_DUR">
+        <xbrli:entity><xbrli:identifier scheme="http://www.nseindia.com">INDUSINDBK</xbrli:identifier></xbrli:entity>
+        <xbrli:period>
+          <xbrli:startDate>2024-04-01</xbrli:startDate>
+          <xbrli:endDate>2024-09-30</xbrli:endDate>
+        </xbrli:period>
+      </xbrli:context>
+      <xbrli:context id="C_INST">
+        <xbrli:entity><xbrli:identifier scheme="http://www.nseindia.com">INDUSINDBK</xbrli:identifier></xbrli:entity>
+        <xbrli:period>
+          <xbrli:instant>2024-09-30</xbrli:instant>
+        </xbrli:period>
+      </xbrli:context>
+      <xbrli:unit id="INR"><xbrli:measure>iso4217:INR</xbrli:measure></xbrli:unit>
+      <xbrli:unit id="INRPerShare"><xbrli:measure>iso4217:INR</xbrli:measure></xbrli:unit>
+      <in-bse-fin:RevenueFromOperations contextRef="C_DUR" unitRef="INR" decimals="-7">298596300000</in-bse-fin:RevenueFromOperations>
+      <in-bse-fin:ProfitLossForPeriod contextRef="C_DUR" unitRef="INR" decimals="-7">35019800000</in-bse-fin:ProfitLossForPeriod>
+      <in-bse-fin:Capital contextRef="C_INST" unitRef="INR" decimals="-7">7790000000</in-bse-fin:Capital>
+      <in-bse-fin:ReservesAndSurplus contextRef="C_INST" unitRef="INR" decimals="-7">649225900000</in-bse-fin:ReservesAndSurplus>
+      <in-bse-fin:PaidUpValueOfEquityShareCapital contextRef="C_INST" unitRef="INR" decimals="-7">7790000000</in-bse-fin:PaidUpValueOfEquityShareCapital>
+      <in-bse-fin:FaceValueOfEquityShareCapital contextRef="C_INST" unitRef="INRPerShare" decimals="2">10.00</in-bse-fin:FaceValueOfEquityShareCapital>
+    </xbrli:xbrl>
+    """
+    xml_file = tmp_path / "indusind.xml"
+    xml_file.write_bytes(xml)
+    prov = NseXbrlProvider()
+    recs = prov.parse_xbrl_document(str(xml_file), "INDUSINDBK", "STANDALONE", "2024-10-24", "TEST_ID2")
+    assert len(recs) == 1
+    rec = recs[0]
+    assert rec.total_equity == 65701.59
+    assert rec.shares_outstanding == 779000000.0
+
+
 def test_close_position_atomic_allows_partial_win_and_scales_pnl(monkeypatch):
     from unittest.mock import patch
     from app import database
