@@ -1392,12 +1392,9 @@ class ExchangePdfParser:
             if fast_pages:
                 if total_doc_pages > 40 and len(fast_pages) > max_scan_pages:
                     max_scan_pages = len(fast_pages)
-                for p_idx, p_t in fast_pages.items():
-                    if _is_char_fragmented(p_t):
-                        lay_t = _extract_page_layout_fast(tmp_pdf_path, p_idx, timeout=3.5)
-                        if lay_t and len(lay_t.strip()) >= 50:
-                            p_t = lay_t
-                    cached_page_texts[p_idx] = p_t
+                # _extract_pdf_pages_fast already runs `pdftotext -layout` across all pages in one shot;
+                # re-running _extract_page_layout_fast per page spawns up to 300 redundant subprocesses on Annual Reports.
+                cached_page_texts.update(fast_pages)
 
         # Determine document-wide unit and multiplier (explicit patterns only, scanning digital pages beyond cover letters)
         doc_mult = 1.0
