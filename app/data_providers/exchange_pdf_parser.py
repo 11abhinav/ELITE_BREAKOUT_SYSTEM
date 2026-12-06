@@ -1622,7 +1622,9 @@ class ExchangePdfParser:
                 fp,
             )
         )
-        candidate_page_indices.extend(_tail_pages)
+        _is_digital_annual_report = bool(total_doc_pages > 40 and (has_digital_rev_page or doc_total_chars >= 15000))
+        if not (_is_digital_annual_report and candidate_page_indices):
+            candidate_page_indices.extend(_tail_pages)
 
         t_start = time.time()
         for page_idx in candidate_page_indices:
@@ -1633,7 +1635,7 @@ class ExchangePdfParser:
                 break
 
             _p3_elapsed = time.time() - t_start
-            if (records and has_cons and _p3_elapsed > 25.0) or (records and _p3_elapsed > 95.0) or _p3_elapsed > 140.0 or (_p3_elapsed > 110.0 and time.time() - t_parse_start > 165.0):
+            if (records and has_cons and _p3_elapsed > 25.0) or (records and _p3_elapsed > 45.0) or _p3_elapsed > 110.0 or (_p3_elapsed > 85.0 and time.time() - t_parse_start > 130.0):
                 if records:
                     logger.info(
                         f"✅ [PDF_PARSER] {symbol}: Extracted {len(records)} record(s); "
@@ -1659,7 +1661,7 @@ class ExchangePdfParser:
             # Fast Digital Text First Invariant (with on-demand OCR fallback for scanned pages when digital didn't yield both statements yet)
             _prefer_180_hint = any(k in (text or "").lower() for k in _UPSIDE_DOWN_TOKENS)
             if _is_scanned_or_sig_only(text):
-                if (not (has_cons and has_std)) and _OCR_AVAILABLE and tmp_pdf_path and page_idx >= 1 and _p3_elapsed < 165.0 and (time.time() - t_parse_start < 175.0):
+                if (not _is_digital_annual_report) and (not (has_cons and has_std)) and _OCR_AVAILABLE and tmp_pdf_path and page_idx >= 1 and _p3_elapsed < 100.0 and (time.time() - t_parse_start < 125.0):
                     try:
                         ocr_attempted_pages.add(page_idx)
                         _p3_img = _render_page_image_fast(tmp_pdf_path, page_idx, timeout=20.0, dpi=175, page_size=_page_box_size(page))
@@ -1789,7 +1791,7 @@ class ExchangePdfParser:
                             f"(pnl_cues={_has_pnl_cues}, numbers={_page_has_financial_numbers}, "
                             f"cover={_is_cover_or_auditor})"
                         )
-                if (not _is_cover_or_auditor) and (page_idx not in ocr_attempted_pages) and _OCR_AVAILABLE and tmp_pdf_path and (time.time() - t_start < 130.0) and (time.time() - t_parse_start < 175.0):
+                if (not _is_digital_annual_report) and (not _is_cover_or_auditor) and (page_idx not in ocr_attempted_pages) and _OCR_AVAILABLE and tmp_pdf_path and (time.time() - t_start < 90.0) and (time.time() - t_parse_start < 120.0) and not (records and _p3_elapsed > 40.0):
                     _orig_text, _orig_text_lower, _orig_norm_lower = text, text_lower, norm_text_lower
                     _orig_score = _score_ocr_readability(_orig_text)
                     try:

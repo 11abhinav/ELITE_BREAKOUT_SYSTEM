@@ -367,5 +367,40 @@ def test_is_financial_result_announcement_allows_annual_report_zip():
     assert is_financial_result_announcement(generic_zip, generic_zip["attchmntFile"]) is False
 
 
+def test_digital_annual_report_skips_ocr_and_tail_scan(monkeypatch):
+    """Digital Annual Reports (>40 pages with digital text) must not run OCR on blank/tail pages."""
+    from unittest.mock import MagicMock
+    from app.data_providers import exchange_pdf_parser as ep
+
+    # Build a synthetic 50-page fast_pages dict: 48 blank/prose pages + 1 digital P&L page
+    pnl_text = (
+        "STATEMENT OF AUDITED FINANCIAL RESULTS FOR THE YEAR ENDED 31ST MARCH 2022\n"
+        "(Rs. in Crores)\n"
+        "Particulars | Year ended 31.03.2022 | Year ended 31.03.2021\n"
+        "Revenue from operations | 458.46 | 390.10\n"
+        "Total Expenses | 340.00 | 300.00\n"
+        "Profit before tax | 118.46 | 90.10\n"
+        "Profit for the period | 93.35 | 70.00\n"
+        "Basic EPS | 51.07 | 38.30\n"
+    )
+    fast_pages = {i: ("Annual Report Corporate Overview " * 20 if i % 2 == 0 else "") for i in range(50)}
+    fast_pages[25] = pnl_text
+
+    fake_reader = MagicMock()
+    fake_reader.pages = [MagicMock() for _ in range(50)]
+
+    monkeypatch.setattr(ep, "_PDF_READER_CLS", lambda *a, **kw: fake_reader)
+    monkeypatch.setattr(ep, "_HAS_PDFTOTEXT", True)
+    monkeypatch.setattr(ep, "_OCR_AVAILABLE", True)
+    monkeypatch.setattr(ep, "_extract_pdf_pages_fast", lambda *a, **kw: fast_pages)
+    monkeypatch.setattr(ep, "_render_page_image_fast", MagicMock(side_effect=AssertionError("Must not OCR digital annual report")))
+    monkeypatch.setattr(ep, "_ocr_image_with_osd", MagicMock(side_effect=AssertionError("Must not OCR digital annual report")))
+
+    parser = ep.ExchangePdfParser()
+    recs = parser.parse_sebi_reg33_pdf(b"%PDF-1.4\n%%EOF", "GMBREW", {"statement_type": "ANNUAL", "filing_date": "2022-04-25"})
+    assert len(recs) >= 1
+
+
+
 
 
