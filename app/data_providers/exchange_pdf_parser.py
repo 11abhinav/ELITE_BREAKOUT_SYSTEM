@@ -785,7 +785,7 @@ def _normalize_ocr_text(text: str) -> str:
     return text
 
 
-def score_page_content(text: str) -> Tuple[int, ConsolidationType]:
+def score_page_content(text: str, _allow_ocr_norm: bool = True) -> Tuple[int, ConsolidationType]:
     """
     Weighted candidate page scoring algorithm for SEBI LODR Regulation 33 Financial Statements.
     Enforces Safeguard A: Weighted multi-signal scoring rather than rigid co-occurrence.
@@ -795,7 +795,7 @@ def score_page_content(text: str) -> Tuple[int, ConsolidationType]:
     if not text or len(text.strip()) < 30:
         return 0, ConsolidationType.STANDALONE
 
-    text_norm = _normalize_ocr_text(text)
+    text_norm = text if _allow_ocr_norm else _normalize_ocr_text(text)
     text_lower = text_norm.lower()
     norm_text_lower = re.sub(r"\s+", " ", text_lower)
 
@@ -921,6 +921,11 @@ def score_page_content(text: str) -> Tuple[int, ConsolidationType]:
     )
     if is_notes_only and not has_strict_pnl_structure and "total expenses" not in norm_and_lower:
         score -= 75
+
+    if _allow_ocr_norm and score < 55 and len(text) < 8000 and any(
+        k in norm_text_lower for k in ("proft", "lncome", "fotal", "staternent", "reven", "earnlng", "particular", "resuits")
+    ):
+        return score_page_content(text, _allow_ocr_norm=False)
 
     return score, basis
 
