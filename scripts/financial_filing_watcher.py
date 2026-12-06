@@ -3683,7 +3683,7 @@ class FinancialFilingWatcher:
                 get_connection,
             )
 
-        global _WATCHER_LOCK_ACQUIRED_AT, _WATCHER_LOCK_OWNER, _ACTIVE_WATCHER_STOP_CTX
+        global _WATCHER_LOCK, _WATCHER_LOCK_ACQUIRED_AT, _WATCHER_LOCK_OWNER, _ACTIVE_WATCHER_STOP_CTX
 
         is_manual_or_force = (
             trigger_type in ("MANUAL", "CLI", "ADMIN_ON_DEMAND", "API", "NON_MARKET_BOOT")
@@ -3709,6 +3709,9 @@ class FinancialFilingWatcher:
                 except Exception:
                     pass
                 lock_acquired = _WATCHER_LOCK.acquire(blocking=False)
+                if not lock_acquired:
+                    _WATCHER_LOCK = threading.Lock()
+                    lock_acquired = _WATCHER_LOCK.acquire(blocking=False)
 
         if not lock_acquired:
             held_info = f" (held for {time.time() - _WATCHER_LOCK_ACQUIRED_AT:.1f}s by {_WATCHER_LOCK_OWNER})" if _WATCHER_LOCK_ACQUIRED_AT else ""
