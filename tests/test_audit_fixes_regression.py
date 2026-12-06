@@ -135,6 +135,51 @@ def test_nse_xbrl_banking_paid_up_capital_over_face_value_shares(tmp_path):
     assert rec.shares_outstanding == 779000000.0
 
 
+def test_roce_uses_quarterly_balance_sheet_equity_fallback(tmp_path):
+    """When annual statement has operating_profit but total_equity=None, ROCE must use quarterly Balance Sheet equity."""
+    import json
+    from datetime import date
+    from unittest.mock import patch
+    from scripts.rebuild_pit_from_exchange import compute_canonical_symbol_row
+
+    raw_dir = tmp_path / "data" / "pit_raw_filings"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    filings = [
+        {
+            "symbol": "TESTCO",
+            "period_end_date": "2026-03-31",
+            "filing_date": "2026-05-20",
+            "statement_type": "ANNUAL",
+            "basis": "STANDALONE",
+            "revenue": 500.0,
+            "operating_profit": 100.0,
+            "net_profit": 70.0,
+            "total_equity": None,
+            "total_debt": None,
+            "shares_outstanding": 10000000.0,
+        },
+        {
+            "symbol": "TESTCO",
+            "period_end_date": "2025-09-30",
+            "filing_date": "2025-11-10",
+            "statement_type": "QUARTERLY",
+            "basis": "STANDALONE",
+            "revenue": 120.0,
+            "operating_profit": 25.0,
+            "net_profit": 18.0,
+            "total_equity": 400.0,
+            "total_debt": 100.0,
+            "shares_outstanding": 10000000.0,
+        },
+    ]
+    (raw_dir / "TESTCO.json").write_text(json.dumps(filings))
+    with patch("scripts.rebuild_pit_from_exchange.BASE_DIR", str(tmp_path)):
+        row = compute_canonical_symbol_row("TESTCO", as_of=date(2026, 12, 6))
+    assert row is not None
+    assert row["debt_to_equity"] == 0.25  # 100 / 400
+    assert row["roce"] == 20.0  # 100 / (400 + 100) * 100
+
+
 def test_close_position_atomic_allows_partial_win_and_scales_pnl(monkeypatch):
     from unittest.mock import patch
     from app import database

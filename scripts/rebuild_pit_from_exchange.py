@@ -553,6 +553,25 @@ def compute_canonical_symbol_row(sym: str, as_of: date) -> Dict[str, Any]:
     if total_equity is not None and float(total_equity) > 0:
         de_ratio = round(float(total_debt or 0.0) / float(total_equity), 2)
 
+    # Fallback ROCE after total_equity / total_debt have been resolved from quarterly Balance Sheets
+    if not roce_vals and total_equity is not None:
+        op_l = latest_f.get("operating_profit")
+        if op_l is None and len(pit_eligible_quarterly) >= 4:
+            _q_ops = [
+                float(q["operating_profit"])
+                for q in pit_eligible_quarterly[-4:]
+                if q.get("operating_profit") is not None and not pd.isna(q.get("operating_profit"))
+            ]
+            if len(_q_ops) == 4:
+                op_l = sum(_q_ops)
+        if op_l is not None:
+            try:
+                ce_l = float(total_equity) + float(total_debt or 0.0)
+                if ce_l > 0:
+                    roce_vals.append(round((float(op_l) / ce_l) * 100.0, 2))
+            except Exception:
+                pass
+
     # Return on Equity (ROE) = Net Profit / Total Equity * 100
     roe_val = None
     if net_profit_val is not None and total_equity is not None:

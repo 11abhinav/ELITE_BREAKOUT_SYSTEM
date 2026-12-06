@@ -1976,7 +1976,11 @@ class FinancialFilingWatcher:
                     elif has_quarterly_gap and quarterly_gap_start:
                         min_cutoff = quarterly_gap_start
                     elif has_missing_canonical_metrics:
-                        min_cutoff = latest_local_period or get_historical_cutoff_date(as_of_date)
+                        if _missing_5y_cagr:
+                            min_cutoff = get_historical_cutoff_date(as_of_date)
+                        else:
+                            _bs_lookback = (as_of - timedelta(days=900)).strftime("%Y-%m-%d")
+                            min_cutoff = min(latest_local_period, _bs_lookback) if latest_local_period else _bs_lookback
                     else:
                         min_cutoff = get_historical_cutoff_date(as_of_date)
                     reason_desc = (
