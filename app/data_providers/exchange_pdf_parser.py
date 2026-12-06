@@ -923,7 +923,7 @@ def score_page_content(text: str, _allow_ocr_norm: bool = True) -> Tuple[int, Co
         score -= 75
 
     if _allow_ocr_norm and score < 55 and len(text) < 8000 and any(
-        k in norm_text_lower for k in ("proft", "lncome", "fotal", "staternent", "reven", "earnlng", "resuits")
+        k in norm_text_lower for k in ("proft", "lncome", "fotal", "staternent", "revcnue", "earnlng", "resuits")
     ):
         return score_page_content(text, _allow_ocr_norm=False)
 
